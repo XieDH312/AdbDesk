@@ -113,15 +113,15 @@
                 </Style>
             </TabControl.Resources>
             <TabItem Header="设备管理">
-        <Grid Margin="0,12,0,0">
+        <Grid x:Name="DeviceManagementGrid" Margin="0,12,0,0" ClipToBounds="True">
             <Grid.RowDefinitions>
-                <RowDefinition Height="Auto" />
-                <RowDefinition Height="*" />
-                <RowDefinition Height="12" />
-                <RowDefinition Height="250" MinHeight="205" />
+                <RowDefinition x:Name="DeviceControlsRow" Height="Auto" />
+                <RowDefinition x:Name="DevicesContentRow" Height="*" />
+                <RowDefinition x:Name="RuntimeLogSplitterRow" Height="12" />
+                <RowDefinition x:Name="RuntimeLogRow" Height="150" />
             </Grid.RowDefinitions>
 
-            <Border Grid.Row="0" Style="{StaticResource CardStyle}" Padding="16,12" Margin="0,0,0,14">
+            <Border x:Name="MirrorControlsPanel" Grid.Row="0" Style="{StaticResource CardStyle}" Padding="16,12" Margin="0,0,0,14">
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
@@ -277,14 +277,43 @@
                 </Grid>
             </Border>
 
+            <GridSplitter x:Name="RuntimeLogSplitter" Grid.Row="2" ResizeDirection="Rows"
+                          ResizeBehavior="PreviousAndNext" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+                          ShowsPreview="False" DragIncrement="1" KeyboardIncrement="20" Cursor="SizeNS"
+                          Focusable="True" IsTabStop="True" Background="Transparent"
+                          AutomationProperties.Name="调整设备列表与运行日志高度"
+                          ToolTip="上下拖动调整日志高度；选中后按上下方向键调整。下次打开自动恢复">
+                <GridSplitter.Template>
+                    <ControlTemplate TargetType="GridSplitter">
+                        <Grid Background="{TemplateBinding Background}">
+                            <Border x:Name="Grip" Width="44" Height="3" CornerRadius="1.5"
+                                    HorizontalAlignment="Center" VerticalAlignment="Center" Background="#CBD5E1" />
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Grip" Property="Background" Value="#2563EB" />
+                                <Setter Property="Background" Value="#E5EEFF" />
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                                <Setter TargetName="Grip" Property="Background" Value="#2563EB" />
+                                <Setter Property="Background" Value="#E5EEFF" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Grip" Property="Opacity" Value="0.3" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </GridSplitter.Template>
+            </GridSplitter>
+
             <Grid Grid.Row="3">
-                <Border Style="{StaticResource CardStyle}" Padding="0">
+                <Border x:Name="RuntimeLogCard" Style="{StaticResource CardStyle}" Padding="0">
                     <Grid>
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="*" />
                         </Grid.RowDefinitions>
-                        <Grid Margin="18,14,12,10">
+                        <Grid x:Name="RuntimeLogHeader" Margin="18,14,12,10">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
@@ -299,6 +328,9 @@
                                 <Button x:Name="CancelInstallMenuButton" Content="取消安装 ▾" Visibility="Collapsed"
                                         Height="28" Padding="10,0" FontSize="11" Margin="0,0,8,0" Click="CancelInstallMenu_Click" />
                                 <Button Content="清空" Height="28" Padding="10,0" FontSize="11" Click="ClearLogButton_Click" />
+                                <Button x:Name="ToggleRuntimeLogButton" Content="收起 ▾" Height="28" Padding="10,0"
+                                        FontSize="11" Margin="8,0,0,0" AutomationProperties.Name="收起运行日志"
+                                        ToolTip="收起日志内容，为设备列表留出更多空间；日志继续记录" />
                             </StackPanel>
                         </Grid>
                         <ListBox x:Name="MirrorLogList" Grid.Row="1" ItemsSource="{Binding MirrorLogs}" BorderThickness="0"

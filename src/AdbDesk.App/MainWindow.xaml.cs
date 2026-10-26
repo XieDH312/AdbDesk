@@ -35,6 +35,7 @@ public partial class MainWindow : Window
         InitializeComponent();
         DataContext = this;
         InitializeMirrorPreferences();
+        InitializeLogPanelLayout();
         InitializeNetworkStatus();
         InitializeConnectionHistory();
         AdbConsole.RefreshRequested += async (_, _) => await RefreshDevicesAsync();
@@ -859,7 +860,7 @@ public partial class MainWindow : Window
             MirrorLogs.RemoveAt(0);
         }
 
-        MirrorLogList.ScrollIntoView(MirrorLogs[^1]);
+        if (MirrorLogList.IsVisible) MirrorLogList.ScrollIntoView(MirrorLogs[^1]);
     }
 
     private void ClearLogButton_Click(object sender, RoutedEventArgs e) => MirrorLogs.Clear();

@@ -8,6 +8,8 @@ public partial class UsageHelpWindow : Window
     private sealed record Entry(string Category, string Action, string Shortcut, string Note);
     private static readonly Entry[] Entries =
     [
+        new("主界面", "调整运行日志高度", "拖动设备与日志之间的手柄", "向下拖扩大设备列表；手柄选中后可用上下方向键，调整结果自动记忆。"),
+        new("主界面", "收起 / 展开运行日志", "日志标题右侧按钮", "收起后日志继续记录；再次展开恢复上次高度，下次打开保持选择。"),
         new("屏幕电源", "手机熄屏", "左 Alt + O", "关闭手机实体屏幕，电脑投屏和控制继续；也可点工具栏按钮。"),
         new("屏幕电源", "手机亮屏", "左 Alt + Shift + O", "恢复手机实体显示；也可点工具栏按钮。"),
         new("屏幕电源", "手机电源键", "左 Alt + P", "相当于手机电源键，可能锁屏；仅关闭实体显示请使用“手机熄屏”。"),
