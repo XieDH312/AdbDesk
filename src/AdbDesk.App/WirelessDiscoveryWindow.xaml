@@ -28,7 +28,7 @@
                     </Border>
                 </StackPanel>
             </DockPanel>
-            <TextBlock Text="发现当前局域网中的连接与配对服务。地址可能变化，执行操作前会重新确认。"
+            <TextBlock Text="搜索 Wi-Fi、有线和电脑热点中的无线 ADB 服务。地址可能变化，执行操作前会重新确认。"
                        Foreground="{StaticResource MutedBrush}" FontSize="12" Margin="0,8,0,0" />
         </StackPanel>
         <Border Grid.Row="1" Background="White" BorderBrush="{StaticResource LineBrush}" BorderThickness="1"
@@ -72,8 +72,8 @@
                                         </Border>
                                         <Border Background="#F1F5F9" CornerRadius="5" Padding="6,2"
                                                 Visibility="{Binding Entry.IsHistoricalName, Converter={StaticResource BoolToVisibility}}"
-                                                ToolTip="此名称来自历史记录，仅用于帮助识别设备。">
-                                            <TextBlock Text="历史名称" Foreground="{StaticResource MutedBrush}" FontSize="11" />
+                                                ToolTip="名称来自之前已连接设备的缓存，仅帮助识别，不表示此地址仍然可用。">
+                                            <TextBlock Text="缓存名称" Foreground="{StaticResource MutedBrush}" FontSize="11" />
                                         </Border>
                                     </WrapPanel>
                                     <TextBlock Grid.Row="2" Text="{Binding ServiceDescription}" Foreground="{StaticResource MutedBrush}"
@@ -111,7 +111,7 @@
         </Grid>
         <DockPanel Grid.Row="4" LastChildFill="True" Margin="0,8,0,0">
             <Button x:Name="ManualPairingButton" DockPanel.Dock="Right" Content="手动配对 / 连接" Click="ManualPairing_Click" Margin="14,0,0,0" />
-            <TextBlock Text="VPN、防火墙或访客 Wi-Fi 可能阻挡 mDNS 组播，导致无法发现。可手动填写手机的 Wi-Fi IP 和对应端口。"
+            <TextBlock Text="支持电脑热点。VPN、防火墙或网络隔离仍可能影响发现；也可手动填写手机的 Wi-Fi IP 和端口。"
                        Foreground="{StaticResource MutedBrush}" FontSize="11" VerticalAlignment="Center" />
         </DockPanel>
     </Grid>

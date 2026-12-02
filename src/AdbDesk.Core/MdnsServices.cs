@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 
 namespace AdbDesk.Core;
 
@@ -21,12 +22,29 @@ internal static class MdnsServices
             if (fields.Length < 3 || !TryNormalizeEndpoint(fields[^1], out var endpoint)) continue;
             var type = fields[^2].TrimEnd('.');
             if (type is not PairingType and not ConnectType and not LegacyType) continue;
-            var name = fields[0].TrimEnd('.');
-            if (name.Length is 0 or > 255 || name.Any(char.IsControl)) continue;
+            // The last two tokens are the service type and endpoint. Preserve all
+            // text before them, including internal spaces and collision suffixes.
+            var endpointStart = line.TrimEnd().Length - fields[^1].Length;
+            var typeEnd = endpointStart;
+            while (typeEnd > 0 && char.IsWhiteSpace(line[typeEnd - 1])) typeEnd--;
+            var typeStart = typeEnd - fields[^2].Length;
+            var name = line[..typeStart].Trim().TrimEnd('.');
+            if (!IsValidName(name)) continue;
             var service = new MdnsService(name, type, endpoint);
             if (seen.Add(service)) services.Add(service);
         }
         return services;
+    }
+
+    internal static bool IsValidName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name) || name.Length > 255) return false;
+        try { _ = new UTF8Encoding(false, true).GetByteCount(name); }
+        catch (EncoderFallbackException) { return false; }
+        foreach (var rune in name.EnumerateRunes())
+            if (Rune.GetUnicodeCategory(rune) is UnicodeCategory.Control or UnicodeCategory.Format or
+                UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator or UnicodeCategory.Surrogate) return false;
+        return true;
     }
 
     internal static IReadOnlyList<string> FindCandidates(string output, string name, string type, IReadOnlyList<LocalNetworkAddress> localAddresses) =>

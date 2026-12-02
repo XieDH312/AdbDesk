@@ -11,9 +11,13 @@ public sealed record WirelessServiceEntry(
     public const string PairingType = MdnsServices.PairingType;
     public bool IsPairing => Type == PairingType;
     public bool IsConnected => !IsPairing && Device?.IsReady == true;
+    public bool IsEndpointUnconfirmed { get; init; }
 }
 
-public sealed record WirelessDiscoverySnapshot(IReadOnlyList<WirelessServiceEntry> Services, string Warning);
+public sealed record WirelessDiscoverySnapshot(IReadOnlyList<WirelessServiceEntry> Services, string Warning)
+{
+    public int RemovedStaleEndpoints { get; init; }
+}
 
 /// <summary>One bounded refresh. Advertisements are never interpreted as authorization or connectivity.</summary>
 public sealed class WirelessDiscoveryService
@@ -22,6 +26,8 @@ public sealed class WirelessDiscoveryService
     private readonly Func<CancellationToken, Task<string>> _readServices;
     private readonly Func<CancellationToken, Task<IReadOnlyList<DeviceInfo>>> _readDevices;
     private readonly Func<DeviceInfo, CancellationToken, Task<DeviceInfo>>? _readName;
+    private readonly Func<string, CancellationToken, Task<WirelessEndpointProbeResult>>? _probeEndpoint;
+    private readonly Func<CancellationToken, Task<LanMdnsDiscoveryResult>>? _readLan;
     private readonly WirelessDeviceNameStore _names;
     private readonly TimeSpan _timeout;
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
@@ -29,7 +35,8 @@ public sealed class WirelessDiscoveryService
     public WirelessDiscoveryService(ToolPaths paths, string nameCachePath)
         : this(token => ReadTextAsync(paths, "mdns services", null, 128 * 1024, token),
             async token => ParseDeviceSnapshot(await ReadTextAsync(paths, "devices -l", null, 256 * 1024, token).ConfigureAwait(false)),
-            nameCachePath, readName: (device, token) => ReadNameAsync(paths, device, token))
+            nameCachePath, readName: (device, token) => ReadNameAsync(paths, device, token),
+            probeEndpoint: WirelessEndpointFilter.ProbeAsync, readLan: LanMdnsDiscovery.DiscoverAsync)
     {
         ArgumentNullException.ThrowIfNull(paths);
     }
@@ -39,11 +46,15 @@ public sealed class WirelessDiscoveryService
         Func<CancellationToken, Task<IReadOnlyList<DeviceInfo>>> readDevices,
         string nameCachePath,
         TimeSpan? timeout = null,
-        Func<DeviceInfo, CancellationToken, Task<DeviceInfo>>? readName = null)
+        Func<DeviceInfo, CancellationToken, Task<DeviceInfo>>? readName = null,
+        Func<string, CancellationToken, Task<WirelessEndpointProbeResult>>? probeEndpoint = null,
+        Func<CancellationToken, Task<LanMdnsDiscoveryResult>>? readLan = null)
     {
         _readServices = readServices ?? throw new ArgumentNullException(nameof(readServices));
         _readDevices = readDevices ?? throw new ArgumentNullException(nameof(readDevices));
         _readName = readName;
+        _probeEndpoint = probeEndpoint;
+        _readLan = readLan;
         _names = new WirelessDeviceNameStore(nameCachePath);
         _timeout = timeout ?? DiscoveryTimeout;
         if (_timeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(timeout));
@@ -64,20 +75,53 @@ public sealed class WirelessDiscoveryService
         {
             var serviceTask = ReadSafelyAsync(_readServices, "", "无线服务发现", deadline.Token, cancellationToken);
             var deviceTask = ReadSafelyAsync(_readDevices, (IReadOnlyList<DeviceInfo>)[], "ADB 连接状态读取", deadline.Token, cancellationToken);
-            await Task.WhenAll(serviceTask, deviceTask).ConfigureAwait(false);
+            // The primary Wi-Fi address does not describe every LAN: a hotspot has its own virtual interface.
+            var lanTask = _readLan is null
+                ? Task.FromResult(new ReadResult<LanMdnsDiscoveryResult>(new([], ""), ""))
+                : ReadSafelyAsync(_readLan, new LanMdnsDiscoveryResult([], ""), "局域网主动发现", deadline.Token, cancellationToken);
+            await Task.WhenAll(serviceTask, deviceTask, lanTask).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             var serviceResult = await serviceTask.ConfigureAwait(false);
             var deviceResult = await deviceTask.ConfigureAwait(false);
+            var lanResult = await lanTask.ConfigureAwait(false);
             if (serviceResult.Value.Length > 128 * 1024)
                 serviceResult = new("", "无线服务发现返回的数据超过大小限制，已忽略。");
-            var services = MdnsServices.Parse(serviceResult.Value);
+            var merged = MdnsServices.Parse(serviceResult.Value).Concat(lanResult.Value.Services).Distinct().ToArray();
+            IReadOnlyList<MdnsService> services = merged.Take(1024).ToArray();
             var devices = deviceResult.Value;
-            var warnings = new List<string> { serviceResult.Warning, deviceResult.Warning };
+            var warnings = new List<string> { serviceResult.Warning, deviceResult.Warning, lanResult.Warning, lanResult.Value.Warning };
+            if (merged.Length > 1024) warnings.Add("无线服务数量超过限制，已保留前 1024 项。");
+            // Remember ambiguity before filtering: an alias cannot silently move to an unverified surviving address.
+            var originallyRepeated = services.GroupBy(service => (service.Name, service.Type))
+                .Where(group => group.Select(service => service.Endpoint).Distinct(StringComparer.Ordinal).Skip(1).Any())
+                .Select(group => group.Key).ToHashSet();
+            var filtered = new WirelessEndpointFilterResult(services, new HashSet<MdnsService>(), 0, "");
+            if (_probeEndpoint is not null)
+            {
+                try
+                {
+                    filtered = await WirelessEndpointFilter.FilterAsync(services, devices, _probeEndpoint, deadline.Token)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    filtered = WirelessEndpointFilter.PreserveUnconfirmed(services, devices);
+                }
+                cancellationToken.ThrowIfCancellationRequested();
+                services = filtered.Services;
+                warnings.Add(filtered.Warning);
+            }
+
+            var remainingCounts = services.GroupBy(service => (service.Name, service.Type))
+                .ToDictionary(group => group.Key, group => group.Select(service => service.Endpoint).Distinct(StringComparer.Ordinal).Count());
+            var aliasAllowed = services.Where(service => !originallyRepeated.Contains((service.Name, service.Type)) ||
+                    remainingCounts[(service.Name, service.Type)] == 1 && !filtered.Unconfirmed.Contains(service))
+                .ToHashSet();
 
             if (_readName is not null)
             {
                 // Never probe USB devices, unmatched IPs, pairing endpoints, or non-ready transports.
-                var matched = services.Select(service => MatchDevice(service, devices))
+                var matched = services.Select(service => MatchDevice(service, devices, aliasAllowed.Contains(service)))
                     .OfType<DeviceInfo>().Where(device => device.IsReady).DistinctBy(device => device.Serial).ToArray();
                 // A canceled runner may still release this managed gate during its bounded cleanup.
                 var nameGate = new SemaphoreSlim(4, 4);
@@ -104,10 +148,13 @@ public sealed class WirelessDiscoveryService
             cancellationToken.ThrowIfCancellationRequested();
             var names = _names.Load();
             warnings.Add(names.Warning);
-            var entries = BuildEntries(services, devices, names.Entries);
+            var entries = BuildEntries(services, devices, names.Entries, aliasAllowed, filtered.Unconfirmed);
             cancellationToken.ThrowIfCancellationRequested();
             warnings.Add(_names.Remember(entries, names.Entries));
-            return new(entries, string.Join("；", warnings.Where(warning => warning.Length > 0).Distinct(StringComparer.Ordinal)));
+            return new(entries, string.Join("；", warnings.Where(warning => warning.Length > 0).Distinct(StringComparer.Ordinal)))
+            {
+                RemovedStaleEndpoints = filtered.RemovedCount
+            };
         }
         finally { _refreshGate.Release(); }
     }
@@ -132,11 +179,12 @@ public sealed class WirelessDiscoveryService
         return devices;
     }
     private static IReadOnlyList<WirelessServiceEntry> BuildEntries(
-        IReadOnlyList<MdnsService> services, IReadOnlyList<DeviceInfo> devices, IReadOnlyList<WirelessDeviceName> history)
+        IReadOnlyList<MdnsService> services, IReadOnlyList<DeviceInfo> devices, IReadOnlyList<WirelessDeviceName> history,
+        IReadOnlySet<MdnsService> aliasAllowed, IReadOnlySet<MdnsService> unconfirmed)
     {
         return services.Select(service =>
         {
-            var device = MatchDevice(service, devices);
+            var device = MatchDevice(service, devices, aliasAllowed.Contains(service));
             var displayName = device?.IsReady == true ? WirelessDeviceNameStore.NormalizeDisplayName(device.DeviceName) : "";
             if (displayName.Length == 0 && device?.IsReady == true)
                 displayName = WirelessDeviceNameStore.NormalizeDisplayName(device.Model);
@@ -151,17 +199,24 @@ public sealed class WirelessDiscoveryService
                 }
             }
             return new WirelessServiceEntry(service.Name, service.Type, service.Endpoint, device,
-                displayName.Length > 0 ? displayName : service.Name, historical);
+                displayName.Length > 0 ? displayName : service.Name, historical)
+            {
+                IsEndpointUnconfirmed = unconfirmed.Contains(service)
+            };
         }).ToArray();
     }
 
-    private static DeviceInfo? MatchDevice(MdnsService service, IReadOnlyList<DeviceInfo> devices)
+    private static DeviceInfo? MatchDevice(MdnsService service, IReadOnlyList<DeviceInfo> devices, bool allowAlias)
     {
         if (service.Type == MdnsServices.PairingType) return null;
+        // Exact transport evidence wins even if an alias advertises a different readiness state.
+        var exact = devices.Where(device => device.Transport == DeviceTransport.Network &&
+                MdnsServices.TryNormalizeEndpoint(device.Serial, out var endpoint) && endpoint == service.Endpoint)
+            .OrderByDescending(device => device.IsReady).FirstOrDefault();
+        if (exact is not null || !allowAlias) return exact;
         var alias = service.Name + "." + service.Type;
         return devices.Where(device => device.Transport == DeviceTransport.Network &&
-                (string.Equals(device.Serial.Trim().TrimEnd('.'), alias, StringComparison.Ordinal) ||
-                 MdnsServices.TryNormalizeEndpoint(device.Serial, out var endpoint) && endpoint == service.Endpoint))
+                string.Equals(device.Serial.Trim().TrimEnd('.'), alias, StringComparison.Ordinal))
             .OrderByDescending(device => device.IsReady).FirstOrDefault();
     }
 

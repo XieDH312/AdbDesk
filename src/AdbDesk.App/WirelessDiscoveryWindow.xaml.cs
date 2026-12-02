@@ -56,16 +56,18 @@ public partial class WirelessDiscoveryWindow : Window
 
     private Task RefreshAsync() => RunOperationAsync(async token =>
     {
-        ShowStatus("正在发现无线 ADB 服务…", false);
+        ShowStatus("正在搜索无线 ADB 服务（含电脑热点）…", false);
         var snapshot = await RefreshSnapshotAsync(token);
         if (snapshot is null)
         {
             ShowStatus("本次刷新未完成，请查看下方发现提示。", true);
             return;
         }
+        var cleanup = snapshot.RemovedStaleEndpoints > 0
+            ? $"已移除 {snapshot.RemovedStaleEndpoints} 个同服务的失效地址。" : "";
         ShowStatus(snapshot.Services.Count == 0
             ? "本次未发现服务。请检查手机无线调试与局域网连接，或使用手动配对 / 连接。"
-            : $"发现 {snapshot.Services.Count} 个服务。请选择目标设备进行连接或配对。", false);
+            : $"发现 {snapshot.Services.Count} 个服务。{cleanup}请选择目标设备进行连接或配对。", false);
     });
 
     private async Task<WirelessDiscoverySnapshot?> RefreshSnapshotAsync(CancellationToken token)
@@ -78,7 +80,9 @@ public partial class WirelessDiscoveryWindow : Window
             if (_closed) return null;
             var rows = snapshot.Services.Select(entry => new ServiceRow(entry)).ToArray();
             ServicesList.ItemsSource = rows;
-            ServiceCountText.Text = $"{rows.Length} 个";
+            ServiceCountText.Text = snapshot.RemovedStaleEndpoints > 0
+                ? $"{rows.Length} 个 · 清理 {snapshot.RemovedStaleEndpoints} 个失效地址"
+                : $"{rows.Length} 个";
             EmptyState.Visibility = rows.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
             _hasSnapshot = true;
             ShowDiscoveryWarning(snapshot.Warning);
@@ -382,7 +386,9 @@ public partial class WirelessDiscoveryWindow : Window
         {
             "device" => "已连接",
             "unauthorized" => "等待授权",
+            "offline" when Entry.IsEndpointUnconfirmed => "设备离线 · 地址待确认",
             "offline" => "设备离线",
+            null when Entry.IsEndpointUnconfirmed => "地址待确认",
             null => "已发现 · 未连接",
             _ => $"状态：{Entry.Device.State}"
         };

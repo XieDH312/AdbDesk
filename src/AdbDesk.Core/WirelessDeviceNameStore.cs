@@ -92,6 +92,6 @@ internal sealed class WirelessDeviceNameStore(string path)
     }
 
     private static bool ValidIdentity(string? name, string? type) =>
-        name is { Length: > 0 and <= 255 } && !name.Any(char.IsWhiteSpace) && !name.Any(char.IsControl) &&
-        !name.EndsWith('.') && type is MdnsServices.ConnectType or MdnsServices.LegacyType;
+        MdnsServices.IsValidName(name) &&
+        !name!.EndsWith('.') && type is MdnsServices.ConnectType or MdnsServices.LegacyType;
 }
