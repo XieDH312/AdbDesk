@@ -155,6 +155,8 @@ public partial class NetworkCaptureWindow : Window
     private async Task CloseCoreAsync()
     {
         _closing = true;
+        // Let WPF finish the canceled Closing event even if all cleanup completes synchronously.
+        await Dispatcher.Yield(DispatcherPriority.Normal);
         _detailGeneration++; _historyGeneration++;
         _fileCancellation?.Cancel();
         UpdateControls();

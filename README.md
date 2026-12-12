@@ -8,7 +8,7 @@ Windows 10/11 x64 桌面工具。设备列表自动刷新，每台手机独立�
 
 v1.0.0-beta.2 起支持应用内更新：右下角「检查更新」，启动时后台检查一次，确认后下载、验证签名并重启替换。首次请完整解压新版便携包；旧版 beta.1 需手动更新一次。发布流程、设置及故障恢复见 [更新说明](docs/updates.md)。
 
-v1.0.0-beta.14（versionCode 10014）增强“发现设备”：主动搜索 Wi-Fi、有线和电脑热点中的无线 ADB 服务，合并多网卡结果；同一完整服务存在可用新地址时清理确认失效的旧地址，无法确认时保留并提示。保留带空格及“(2)”后缀的完整服务名称，明确区分缓存名称、端口可达和 ADB 已连接。保留日志区域拖动／收起、应用管理、投屏、ADB 和网络抓包功能。旧版开启“接收测试版本”后可更新，详见[本版说明](docs/releases/v1.0.0-beta.14.md)。
+v1.0.0-beta.15（versionCode 10015）修复了关闭“网络抓包”窗口时可能导致整个 AdbDesk 退出的问题。使用旧版时，开启“接收测试版本”即可检查更新。[查看本版说明](docs/releases/v1.0.0-beta.15.md)
 
 源码同步于 [GitHub](https://github.com/XieDH312/AdbDesk) 和 [Gitee](https://gitee.com/xiedh/AdbTools)，便携包及更新附件发布在 [GitHub Releases](https://github.com/XieDH312/AdbDesk/releases)。直接使用请下载 `AdbDesk-*-win-x64.zip`；Source code 压缩包需要自行构建。
 
