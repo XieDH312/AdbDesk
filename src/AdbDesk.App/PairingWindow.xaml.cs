@@ -93,8 +93,8 @@ public partial class PairingWindow : Window
         MinHeight = Math.Min(MinHeight, availableHeight);
         Width = Math.Min(Width, availableWidth);
         Height = Math.Min(Height, availableHeight);
-        Left = Math.Clamp(Left, work.Left + 8, work.Right - Width - 8);
-        Top = Math.Clamp(Top, work.Top + 8, work.Bottom - Height - 8);
+        Left = WirelessWindowPlacement.Clamp(Left, work.Left, work.Right, Width);
+        Top = WirelessWindowPlacement.Clamp(Top, work.Top, work.Bottom, Height);
     }
 
     [StructLayout(LayoutKind.Sequential)]

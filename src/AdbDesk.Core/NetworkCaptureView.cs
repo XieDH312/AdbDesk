@@ -16,7 +16,11 @@ public static class NetworkCaptureView
         if (!string.IsNullOrWhiteSpace(domain))
         {
             if (!Uri.TryCreate(entry.Url, UriKind.Absolute, out var uri)) return false;
-            var host = uri.IdnHost.TrimEnd('.'); var filter = domain.Trim().TrimEnd('.');
+            // Uri.TryCreate can accept a Unicode host that fails IDN conversion later.
+            string host;
+            try { host = uri.IdnHost.TrimEnd('.'); }
+            catch (UriFormatException) { return false; }
+            var filter = domain.Trim().TrimEnd('.');
             if (!host.Equals(filter, StringComparison.OrdinalIgnoreCase) && !host.EndsWith("." + filter, StringComparison.OrdinalIgnoreCase)) return false;
         }
         if (method.Length > 0 && !entry.Method.Equals(method, StringComparison.OrdinalIgnoreCase)) return false;
@@ -83,7 +87,7 @@ public static class NetworkCaptureView
             }
             return new(bytes, "");
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         { return new(null, ex.Message); }
     }
 

@@ -14,6 +14,8 @@ public sealed record CaptureJsonNode(string Label, IReadOnlyList<CaptureJsonNode
 public partial class NetworkCaptureWindow
 {
     private int _detailGeneration;
+    private readonly SemaphoreSlim _detailReader = new(1, 1);
+    private CancellationTokenSource? _detailCancellation;
     private string _requestText = "", _responseText = "", _requestFormatted = "", _responseFormatted = "";
     private IReadOnlyList<CaptureJsonNode> _requestTree = [], _responseTree = [];
     private const int DisplayTextLimit = 512 * 1024;
@@ -32,9 +34,17 @@ public partial class NetworkCaptureWindow
         FailuresOnly.IsChecked = SlowOnly.IsChecked = false;
     }
 
+    private void InvalidateDetails()
+    {
+        _detailGeneration++;
+        _detailCancellation?.Cancel();
+    }
+
     private async void Request_Changed(object sender, SelectionChangedEventArgs e)
     {
-        var generation = ++_detailGeneration;
+        InvalidateDetails();
+        if (_closing || IsClosed) return;
+        var generation = _detailGeneration;
         _requestText = _responseText = _requestFormatted = _responseFormatted = "";
         _requestTree = _responseTree = [];
         RenderBodyViews();
@@ -47,21 +57,34 @@ public partial class NetworkCaptureWindow
         RequestHeadersOutput.Text = HeaderText(entry.RequestHeaderItems, entry.RequestHeaders, entry.RequestHeadersComplete);
         ResponseHeadersOutput.Text = HeaderText(entry.ResponseHeaderItems, entry.ResponseHeaders, entry.ResponseHeadersComplete);
         var directory = ViewDirectory;
+        using var cancellation = new CancellationTokenSource();
+        _detailCancellation = cancellation;
+        var token = cancellation.Token;
         try
         {
-            var bodies = await Task.Run(() =>
+            await _detailReader.WaitAsync(token);
+            try
             {
-                var request = directory is null ? entry.RequestBody : NetworkCaptureView.ReadBodyText(entry, false, directory);
-                var response = directory is null ? entry.ResponseBody : NetworkCaptureView.ReadBodyText(entry, true, directory);
-                return (request, response, requestFormatted: NetworkCaptureView.FormatJson(request),
-                    responseFormatted: NetworkCaptureView.FormatJson(response), requestTree: JsonTree(request), responseTree: JsonTree(response));
-            });
-            if (IsClosed || _closing || generation != _detailGeneration) return;
-            _requestText = bodies.request; _responseText = bodies.response;
-            _requestFormatted = bodies.requestFormatted; _responseFormatted = bodies.responseFormatted;
-            _requestTree = bodies.requestTree; _responseTree = bodies.responseTree;
-            RenderBodyViews();
+                var bodies = await Task.Run(() =>
+                {
+                    var request = directory is null ? entry.RequestBody : NetworkCaptureView.ReadBodyText(entry, false, directory);
+                    token.ThrowIfCancellationRequested();
+                    var response = directory is null ? entry.ResponseBody : NetworkCaptureView.ReadBodyText(entry, true, directory);
+                    token.ThrowIfCancellationRequested();
+                    var requestFormatted = FormatPreview(request);
+                    var responseFormatted = FormatPreview(response);
+                    token.ThrowIfCancellationRequested();
+                    return (request, response, requestFormatted, responseFormatted, requestTree: JsonTree(request), responseTree: JsonTree(response));
+                }, token);
+                if (IsClosed || _closing || generation != _detailGeneration) return;
+                _requestText = bodies.request; _responseText = bodies.response;
+                _requestFormatted = bodies.requestFormatted; _responseFormatted = bodies.responseFormatted;
+                _requestTree = bodies.requestTree; _responseTree = bodies.responseTree;
+                RenderBodyViews();
+            }
+            finally { _detailReader.Release(); }
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex)
         {
             if (IsClosed || _closing || generation != _detailGeneration) return;
@@ -69,7 +92,15 @@ public partial class NetworkCaptureWindow
             _responseText = _responseFormatted = "无法读取完整正文：" + ex.Message + "\n\n有限预览：\n" + entry.ResponseBody;
             RenderBodyViews();
         }
+        finally
+        {
+            if (ReferenceEquals(_detailCancellation, cancellation)) _detailCancellation = null;
+        }
     }
+
+    private static string FormatPreview(string text) =>
+        text.Length <= DisplayTextLimit ? NetworkCaptureView.FormatJson(text) :
+        "[正文超过格式化预览上限，显示原始内容]\n" + text[..DisplayTextLimit];
 
     private static string HeaderText(IReadOnlyList<NetworkHeader>? headers, string fallback, bool complete) =>
         (complete ? "" : "[头部不完整或未验证]\n") + (headers is null ? fallback : string.Join("\n", headers.Select(h => h.Name + ": " + h.Value)));
@@ -166,7 +197,8 @@ public partial class NetworkCaptureWindow
         if (position < 0) position = box.Text.IndexOf(term, StringComparison.OrdinalIgnoreCase);
         if (position < 0) { StatusText.Text = "当前详情页未找到该内容（搜索范围为已显示文本）。"; return; }
         box.Focus(); box.Select(position, term.Length);
-        box.ScrollToLine(box.GetLineIndexFromCharacterIndex(position));
+        var line = box.GetLineIndexFromCharacterIndex(position);
+        if (line >= 0 && line < box.LineCount) box.ScrollToLine(line);
     }
 
     private async void CopyCurl_Click(object sender, RoutedEventArgs e)

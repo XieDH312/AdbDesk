@@ -1,4 +1,3 @@
-using System.IO;
 using System.Windows;
 using AdbDesk.Core;
 
@@ -22,9 +21,7 @@ public partial class MainWindow
             existing.Activate();
             return;
         }
-        var cachePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "AdbDesk", "wireless-device-names.json");
-        var discovery = new WirelessDiscoveryService(paths, cachePath);
+        if (_wirelessDiscovery is not { } discovery) return;
         var window = new WirelessDiscoveryWindow(discovery, pairing, adb, OnWirelessConnectionConfirmedAsync,
             endpoint => OpenPairingWindow(PairingTab.Code, string.IsNullOrWhiteSpace(endpoint) ? null : endpoint))
         {
@@ -32,9 +29,11 @@ public partial class MainWindow
             DisconnectAsync = DisconnectDeviceAsync
         };
         _wirelessDiscoveryWindow = window;
+        UpdateWirelessMonitor();
         window.Closed += (_, _) =>
         {
             if (ReferenceEquals(_wirelessDiscoveryWindow, window)) _wirelessDiscoveryWindow = null;
+            UpdateWirelessMonitor();
         };
         window.Show();
     }
@@ -70,6 +69,7 @@ public partial class MainWindow
         if (InstallTasks.Any(task => task.Serial == device.Serial && ActiveInstallStates.Contains(task.Status)))
             return new DisconnectResult(false, "这台设备有安装任务，请等待完成或取消安装后再断开连接。");
 
+        InterruptAutoConnect();
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
         if (row is not null)
         {
@@ -81,15 +81,32 @@ public partial class MainWindow
         DisconnectResult result;
         try
         {
+            // Pause our own reconnect before ADB emits a removal event, even if mDNS is missing.
+            if (WirelessSettings.Devices.Length > 0)
+            {
+                var serial = "";
+                if (_toolPaths is { } paths && device.IsReady)
+                {
+                    try { serial = await Task.Run(() => WirelessDiscoveryService.ReadWirelessSerialAsync(paths, device, lifetime.Token), lifetime.Token); }
+                    catch (Exception ex) when (ex is not OperationCanceledException) { App.Diagnostics?.RecordException("wireless-pause", ex); }
+                }
+                _wirelessSession.Pause(device, WirelessSettings, serial);
+            }
             result = await service.DisconnectWirelessAsync(device, lifetime.Token);
             if (_isClosing) return result;
             row?.SetWirelessStatus(result.Message);
             AppendMirrorLog(device.Serial, result.Message);
             if (result.Disconnected)
             {
-                _mirrorService?.Stop(device.Serial);
-                if (row is not null)
+                if (row is null)
                 {
+                    CloseMirrorToolbar(device.Serial);
+                    _mirrorService?.Stop(device.Serial);
+                }
+                else
+                {
+                    CancelDetails(row);
+                    StopMirror(row);
                     row.IsMirroring = false;
                     row.Update(row.Device with { State = "offline" });
                     row.PropertyChanged -= DeviceRow_PropertyChanged;

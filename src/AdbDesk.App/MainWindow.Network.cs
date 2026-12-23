@@ -47,6 +47,7 @@ public partial class MainWindow
     {
         _networkRefreshDelay.Stop();
         RefreshNetworkStatus();
+        ScheduleWirelessRefresh(networkChanged: true);
     }
 
     private void NetworkStatus_Closed(object? sender, EventArgs e)

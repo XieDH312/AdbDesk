@@ -10,8 +10,10 @@ internal sealed class MdnsPacketCollector
     private const int MaximumPacketRecords = 256;
     private const int MaximumRoundRecords = 2048;
     private const int MaximumServices = 1024;
+    private const int MaximumFollowUpsPerInterface = 8;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private readonly Dictionary<RecordKey, CachedRecord> _records = [];
+    private readonly Dictionary<string, HashSet<(string Responder, ushort Type, string Name)>> _asked = [];
     private int _recordsRead;
 
     internal bool IsLimited { get; private set; }
@@ -20,33 +22,38 @@ internal sealed class MdnsPacketCollector
     {
         if (serviceType is not MdnsServices.ConnectType and not MdnsServices.PairingType and not MdnsServices.LegacyType)
             throw new ArgumentException("Unsupported ADB mDNS service type.", nameof(serviceType));
+        return CreateQuestion([.. serviceType.Split('.'), "local"], 12, transactionId);
+    }
+
+    private static byte[] CreateQuestion(string[] labels, ushort type, ushort transactionId)
+    {
         var bytes = new List<byte> { (byte)(transactionId >> 8), (byte)transactionId, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
-        foreach (var label in serviceType.Split('.').Append("local"))
+        foreach (var label in labels)
         {
             var encoded = StrictUtf8.GetBytes(label);
             bytes.Add((byte)encoded.Length);
             bytes.AddRange(encoded);
         }
-        bytes.AddRange([0, 0, 12, 0, 1]);
+        bytes.AddRange([0, (byte)(type >> 8), (byte)type, 0, 1]);
         return bytes.ToArray();
     }
 
-    internal void AddPacket(byte[] packet, LocalNetworkAddress network, string responderAddress, DateTimeOffset receivedAt)
+    internal IReadOnlyList<byte[]> AddPacket(byte[] packet, LocalNetworkAddress network, string responderAddress, DateTimeOffset receivedAt)
     {
-        if (packet is null || network is null) return;
-        if (packet.Length > MaximumPacketBytes) { IsLimited = true; return; }
+        if (packet is null || network is null) return [];
+        if (packet.Length > MaximumPacketBytes) { IsLimited = true; return []; }
         if (packet.Length < 12 || !TryNetwork(network, out var local, out var mask) ||
-            !TryAddress(responderAddress, out var remote) || !InSubnet(remote, local, mask)) return;
+            !TryAddress(responderAddress, out var remote) || !InSubnet(remote, local, mask)) return [];
         var reader = new PacketReader(packet);
         var flags = reader.Read16(2);
         // Responses only: standard opcode, no truncation, and successful response code.
-        if ((flags & 0xfa0f) != 0x8000) return;
+        if ((flags & 0xfa0f) != 0x8000) return [];
         var questions = reader.Read16(4);
         var recordCount = reader.Read16(6) + reader.Read16(8) + reader.Read16(10);
         if (questions > MaximumPacketRecords || recordCount > MaximumPacketRecords || recordCount > MaximumRoundRecords - _recordsRead)
         {
             IsLimited = true;
-            return;
+            return [];
         }
         // Count all parsed RRs, including unknown types and repeated packets, so hostile
         // refreshes cannot evade the round's work budget by reusing the same identity.
@@ -103,8 +110,8 @@ internal sealed class MdnsPacketCollector
             }
             if (offset != packet.Length) throw new InvalidPacketException();
         }
-        catch (InvalidPacketException) { return; }
-        catch (DecoderFallbackException) { return; }
+        catch (InvalidPacketException) { return []; }
+        catch (DecoderFallbackException) { return []; }
 
         // Commit only after the complete packet validates: a malformed trailing record
         // must not publish earlier answers or delete a valid identity with a forged goodbye.
@@ -134,7 +141,50 @@ internal sealed class MdnsPacketCollector
                 _records[key] = new(record, scope, local, mask, receivedAt, receivedAt.AddSeconds(seconds));
             }
         }
+        return parsed.Any(record => record.Ttl > 0 && record.Type is 12 or 33) ? FollowUps(scope, receivedAt) : [];
     }
+
+    private IReadOnlyList<byte[]> FollowUps(ResponseScope scope, DateTimeOffset now)
+    {
+        if (!_asked.TryGetValue(scope.InterfaceAddress, out var asked)) _asked[scope.InterfaceAddress] = asked = [];
+        if (asked.Count >= MaximumFollowUpsPerInterface) return [];
+        // Only follow a live, validated ADB PTR. A common host name like Android.local
+        // seen on another phone cannot satisfy or suppress this phone's question.
+        var live = _records.Values.Where(record => record.Scope == scope && record.ExpiresAt > now).ToArray();
+        var services = live.Where(record => record.Record.Type == 33).ToLookup(record => record.Record.Owner.Key);
+        var hosts = live.Where(UsableAddress).Select(record => record.Record.Owner.Key).ToHashSet();
+        var queries = new List<byte[]>();
+        foreach (var (_, instance, _) in Advertisements(live))
+        {
+            if (!services.Contains(instance.Key)) Ask(instance, 33);
+            foreach (var service in services[instance.Key])
+            {
+                if (service.Record.Port != 0 && service.Record.Target is { Labels.Length: >= 2 } host &&
+                    AsciiEqual(host.Labels[^1], "local") && !hosts.Contains(host.Key))
+                    Ask(host, 1);
+                if (asked.Count == MaximumFollowUpsPerInterface) break;
+            }
+            if (asked.Count == MaximumFollowUpsPerInterface) break;
+        }
+        return queries;
+
+        void Ask(DnsName name, ushort type)
+        {
+            if (asked.Add((scope.ResponderAddress, type, name.Key)))
+                queries.Add(CreateQuestion(name.Labels, type, (ushort)Random.Shared.Next(ushort.MaxValue + 1)));
+        }
+    }
+
+    private static IEnumerable<(ResponseScope Scope, DnsName Instance, string Type)> Advertisements(IEnumerable<CachedRecord> records)
+    {
+        foreach (var pointer in records)
+            if (pointer.Record.Type == 12 && TryServiceType(pointer.Record.Owner, out var type) &&
+                pointer.Record.Target is { } instance && TryInstance(instance, out var instanceType) && type == instanceType)
+                yield return (pointer.Scope, instance, type);
+    }
+
+    private static bool UsableAddress(CachedRecord record) =>
+        record.Record.Type == 1 && TryAddress(record.Record.Address, out var remote) && InSubnet(remote, record.Local, record.Mask);
 
     internal IReadOnlyList<MdnsService> Build(DateTimeOffset now)
     {
@@ -148,17 +198,14 @@ internal sealed class MdnsPacketCollector
             .ToLookup(record => (record.Scope, record.Record.Owner.Key));
         // Reject unusable A records once before joining with SRV ports; invalid
         // records must not multiply parsing work while producing no services.
-        var addresses = _records.Values.Where(record => record.Record.Type == 1 &&
-                TryAddress(record.Record.Address, out var remote) && InSubnet(remote, record.Local, record.Mask))
+        var addresses = _records.Values.Where(UsableAddress)
             .ToLookup(record => (record.Scope, record.Record.Owner.Key));
-        foreach (var pointer in _records.Values.Where(record => record.Record.Type == 12))
+        foreach (var (scope, instance, type) in Advertisements(_records.Values))
         {
-            if (!TryServiceType(pointer.Record.Owner, out var type) || pointer.Record.Target is not { } instance ||
-                !TryInstance(instance, out var instanceType) || type != instanceType) continue;
-            foreach (var service in services[(pointer.Scope, instance.Key)])
+            foreach (var service in services[(scope, instance.Key)])
             {
                 if (service.Record.Port == 0 || service.Record.Target is not { Labels.Length: > 0 } host) continue;
-                foreach (var address in addresses[(pointer.Scope, host.Key)])
+                foreach (var address in addresses[(scope, host.Key)])
                 {
                     var entry = new MdnsService(instance.Labels[0], type, $"{address.Record.Address}:{service.Record.Port.ToString(CultureInfo.InvariantCulture)}");
                     if (seen.Add(entry))

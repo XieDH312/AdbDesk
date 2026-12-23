@@ -16,6 +16,9 @@ internal static class LanMdnsDiscovery
     private static readonly TimeSpan RetryDelay = TimeSpan.FromMilliseconds(800);
     private static readonly IPEndPoint MulticastEndpoint = new(IPAddress.Parse("224.0.0.251"), 5353);
 
+    // A partial answer can produce follow-up questions for this interface's existing mDNS socket.
+    internal delegate IReadOnlyList<byte[]> ReceivePacket(byte[] packet, string responder);
+
     internal static async Task<LanMdnsDiscoveryResult> DiscoverAsync(CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
@@ -38,7 +41,7 @@ internal static class LanMdnsDiscovery
 
     internal static async Task<LanMdnsDiscoveryResult> DiscoverAsync(
         IReadOnlyList<LocalNetworkAddress> addresses,
-        Func<LocalNetworkAddress, Action<byte[], string>, CancellationToken, Task> query,
+        Func<LocalNetworkAddress, ReceivePacket, CancellationToken, Task> query,
         CancellationToken token,
         TimeSpan? timeout = null)
     {
@@ -62,19 +65,20 @@ internal static class LanMdnsDiscovery
         budget.CancelAfter(duration);
         var budgetToken = budget.Token;
 
-        void Receive(InterfaceRound state, byte[] packet, string responder)
+        IReadOnlyList<byte[]> Receive(InterfaceRound state, byte[] packet, string responder)
         {
             lock (sync)
             {
                 // The callback never touches a CTS or a semaphore. Late raw queries may outlive their bounded wrappers.
                 if (closed || !state.Active || budgetToken.IsCancellationRequested ||
-                    state.PacketCount >= MaximumPacketsPerInterface || packetCount >= MaximumPackets) return;
+                    state.PacketCount >= MaximumPacketsPerInterface || packetCount >= MaximumPackets) return [];
                 state.PacketCount++;
                 packetCount++;
+                IReadOnlyList<byte[]> followUps = [];
                 if (packet is { Length: > MaximumPacketBytes })
                     warnings.Add("局域网 mDNS 忽略了超过 16 KiB 的数据包，已保留部分发现结果。");
                 else if (packet is { Length: > 0 })
-                    collector.AddPacket(packet, state.Network, responder, DateTimeOffset.UtcNow);
+                    followUps = collector.AddPacket(packet, state.Network, responder, DateTimeOffset.UtcNow);
 
                 if (state.PacketCount == MaximumPacketsPerInterface)
                 {
@@ -86,6 +90,7 @@ internal static class LanMdnsDiscovery
                     warnings.Add("局域网 mDNS 已达到本轮 256 个数据包上限，已保留部分发现结果。");
                     allPacketsReceived.TrySetResult();
                 }
+                return state.PacketCount < MaximumPacketsPerInterface && packetCount < MaximumPackets ? followUps : [];
             }
         }
 
@@ -164,7 +169,7 @@ internal static class LanMdnsDiscovery
     private static uint ToUInt32(byte[] address) =>
         ((uint)address[0] << 24) | ((uint)address[1] << 16) | ((uint)address[2] << 8) | address[3];
 
-    private static async Task QueryInterfaceAsync(LocalNetworkAddress network, Action<byte[], string> receive, CancellationToken token)
+    private static async Task QueryInterfaceAsync(LocalNetworkAddress network, ReceivePacket receive, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         var localAddress = IPAddress.Parse(network.Address);
@@ -196,7 +201,7 @@ internal static class LanMdnsDiscovery
         }
     }
 
-    private static async Task SendRoundAsync(UdpClient client, byte[][] packets, CancellationToken token)
+    private static async Task SendRoundAsync(UdpClient client, IReadOnlyList<byte[]> packets, CancellationToken token)
     {
         foreach (var packet in packets)
             await client.SendAsync(packet.AsMemory(), MulticastEndpoint, token).ConfigureAwait(false);
@@ -208,14 +213,16 @@ internal static class LanMdnsDiscovery
         await SendRoundAsync(client, packets, token).ConfigureAwait(false);
     }
 
-    private static async Task ReceivePacketsAsync(UdpClient client, Action<byte[], string> receive, CancellationToken token)
+    private static async Task ReceivePacketsAsync(UdpClient client, ReceivePacket receive, CancellationToken token)
     {
         for (var index = 0; index < MaximumPacketsPerInterface; index++)
         {
             var response = await client.ReceiveAsync(token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
             // Ignored source ports still consume the datagram budget, but their payload never reaches the DNS collector.
-            receive(response.RemoteEndPoint.Port == 5353 ? response.Buffer : [], response.RemoteEndPoint.Address.ToString());
+            var followUps = receive(response.RemoteEndPoint.Port == 5353 ? response.Buffer : [], response.RemoteEndPoint.Address.ToString());
+            if (followUps.Count > 0)
+                await SendRoundAsync(client, followUps, token).ConfigureAwait(false);
         }
     }
 

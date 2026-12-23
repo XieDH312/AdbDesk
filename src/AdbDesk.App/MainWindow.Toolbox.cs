@@ -8,7 +8,7 @@ public partial class MainWindow
     private async Task<string> RestartAdbServerAsync()
     {
         if (_isClosing || _adbRestarting || _toolPaths is not { } paths) return "ADB 工具尚未就绪。";
-        bool Busy() => AdbConsole.IsRunning || AppToolbox.IsRunning || _quickConnecting ||
+        bool Busy() => AdbConsole.IsRunning || AppToolbox.IsRunning || _quickConnecting || _automaticConnection is not null || _manualIpRequests.Count > 0 ||
             Devices.Any(d => d.IsConnectionBusy || d.IsCapturing) ||
             InstallTasks.Any(t => ActiveInstallStates.Contains(t.Status)) || _pairingWindow?.IsVisible == true ||
             _wirelessDiscoveryWindow?.IsVisible == true;
@@ -37,7 +37,9 @@ public partial class MainWindow
                 // that probe could spawn a replacement server between kill and start.
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
                 timeout.CancelAfter(TimeSpan.FromSeconds(30));
-                while (Volatile.Read(ref _refreshing) != 0) await Task.Delay(100, timeout.Token);
+                await StopWirelessMonitorAsync().WaitAsync(timeout.Token);
+                CancelAllDetails();
+                while (_refreshing || _activeDetailCount != 0) await Task.Delay(100, timeout.Token);
                 var status = await new RunningAppsService(paths).RestartServerAsync(_lifetime.Token);
                 return "ADB 服务已重启。请按需重新连接无线设备并启动投屏。\r\n" + status;
             }
@@ -52,6 +54,7 @@ public partial class MainWindow
                 {
                     ApplicationSurface.IsEnabled = true;
                     _deviceTimer.Start();
+                    UpdateWirelessMonitor();
                     await RefreshDevicesAsync();
                 }
             }

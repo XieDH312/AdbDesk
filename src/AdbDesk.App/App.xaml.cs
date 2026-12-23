@@ -9,6 +9,15 @@ namespace AdbDesk.App;
 public partial class App : Application
 {
     private SingleInstanceGate? _instance;
+    internal static LocalDiagnostics? Diagnostics { get; private set; }
+
+    private static void OnFatalError(object sender, UnhandledExceptionEventArgs args)
+    {
+        if (args.ExceptionObject is Exception error) Diagnostics?.RecordFatal(error);
+    }
+
+    private static void OnTaskFailure(object? sender, UnobservedTaskExceptionEventArgs args) =>
+        Diagnostics?.RecordException("background-task", args.Exception);
 
     protected override async void OnStartup(StartupEventArgs e)
     {
@@ -35,11 +44,15 @@ public partial class App : Application
                 Shutdown();
                 return;
             }
+            Diagnostics = new LocalDiagnostics(LocalDiagnostics.DirectoryPath, Dispatcher);
+            AppDomain.CurrentDomain.UnhandledException += OnFatalError;
+            TaskScheduler.UnobservedTaskException += OnTaskFailure;
             MainWindow = new MainWindow();
             MainWindow.Show();
         }
         catch (Exception exception)
         {
+            Diagnostics?.RecordException("startup", exception);
             MessageBox.Show($"AdbDesk 启动失败：{exception.Message}", "AdbDesk", MessageBoxButton.OK, MessageBoxImage.Error);
             Shutdown(1);
         }
@@ -89,6 +102,10 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        AppDomain.CurrentDomain.UnhandledException -= OnFatalError;
+        TaskScheduler.UnobservedTaskException -= OnTaskFailure;
+        Diagnostics?.Dispose();
+        Diagnostics = null;
         _instance?.Dispose();
         base.OnExit(e);
     }

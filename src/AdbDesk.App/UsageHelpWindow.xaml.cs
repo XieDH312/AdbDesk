@@ -48,7 +48,19 @@ public partial class UsageHelpWindow : Window
             "4. 主界面发起的 APK 安装结果在底部运行日志中，进行时可从“取消安装”菜单取消指定任务。拖入投屏窗口的安装由 scrcpy 管理，结果也写入运行日志，但不能从主界面取消。\n\n" +
             "5. 开启无线要求手机与电脑在同一局域网，电脑可使用网线。切换连接方式可能短暂断开投屏；结果确认前保持 USB 连接。\n\n" +
             "6. ADB 控制台支持命令库、自定义命令、输出及历史。程序不会自动停止共享 ADB 服务；只有明确执行 kill-server 或确认工具箱服务重启时才会停止。\n\n" +
-            "7. 手机无线调试端口变化后，点击顶部“发现设备”。选择当前服务即可连接；配对服务只用于配对。列表显示最新地址和实际无线连接状态，“历史名称”只作识别提示。打开或手动刷新时发现，不在后台持续扫描。";
+            "7. 顶部“发现设备”可查看当前无线连接、无线调试和配对服务。手机连着电脑热点却没发现服务时，只填无线调试主页的连接端口即可。配对端口只用于配对。\n" +
+            "8. 在已连接的 TLS 设备上勾选“自动重连”，可选“重连后投屏”。手动断开会暂停该设备的重连，点击“恢复重连”或重启程序可恢复。服务未广播时请手动连接。";
+    }
+
+    private void OpenDiagnostics_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            System.IO.Directory.CreateDirectory(LocalDiagnostics.DirectoryPath);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(LocalDiagnostics.DirectoryPath)
+                { UseShellExecute = true })?.Dispose();
+        }
+        catch (Exception ex) { StatusText.Text = "无法打开诊断文件夹：" + ex.Message; }
     }
 
     private void Search_Changed(object sender, TextChangedEventArgs e)

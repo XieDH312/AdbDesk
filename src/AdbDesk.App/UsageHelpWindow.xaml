@@ -41,6 +41,16 @@
                     <TextBlock x:Name="ConnectionHelpText" FontSize="14" LineHeight="25"/>
                 </ScrollViewer>
             </TabItem>
+            <TabItem Header="故障诊断" Padding="16,8">
+                <StackPanel Margin="18,22">
+                    <TextBlock FontSize="18" FontWeight="SemiBold" Text="排查闪退与卡顿"/>
+                    <TextBlock Margin="0,12,0,0" TextWrapping="Wrap" LineHeight="24"
+                               Text="如果遇到闪退或卡顿，可以在这里打开本地记录。最新记录保存在 stability.log，上一份保存在 stability.previous.log。"/>
+                    <TextBlock Margin="0,10,0,18" TextWrapping="Wrap" LineHeight="24" Foreground="{StaticResource MutedBrush}"
+                               Text="记录应用版本、设备列表查询耗时、详情超时、超过 2 秒的界面延迟和异常调用位置。每份最多 1 MiB，保留两份。只保存在本机，不会自动上传。"/>
+                    <Button Content="打开诊断文件夹" HorizontalAlignment="Left" Click="OpenDiagnostics_Click"/>
+                </StackPanel>
+            </TabItem>
         </TabControl>
         <DockPanel Grid.Row="2" Margin="0,14,0,0">
             <TextBlock x:Name="StatusText" Text="帮助可保持打开；拖动窗口到旁边，对照操作。" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}"/>

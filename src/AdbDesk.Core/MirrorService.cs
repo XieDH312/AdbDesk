@@ -2,12 +2,14 @@ using System.Diagnostics;
 
 namespace AdbDesk.Core;
 
-public sealed class MirrorService : IDisposable
+public sealed class MirrorService : IDisposable, IAsyncDisposable
 {
     private readonly ToolPaths _paths;
     private readonly object _sync = new();
     private readonly Dictionary<string, MirrorSession> _sessions = new(StringComparer.Ordinal);
-    private bool _disposed;
+    // Stopped sessions may still be draining output when another mirror starts for the same device.
+    private readonly HashSet<MirrorSession> _monitored = [];
+    private Task? _shutdown;
 
     public MirrorService(ToolPaths paths) => _paths = paths ?? throw new ArgumentNullException(nameof(paths));
 
@@ -45,38 +47,28 @@ public sealed class MirrorService : IDisposable
         if (options.WindowWidth is < 2 or > 32768 || options.WindowHeight is < 2 or > 32768)
             throw new ArgumentOutOfRangeException(nameof(options), "窗口初始尺寸无效。");
 
-        MirrorSession session;
         lock (_sync)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_sessions.TryGetValue(device.Serial, out var existing) && Volatile.Read(ref existing.Completed) == 0) return;
-            if (existing is not null)
-            {
-                _sessions.Remove(device.Serial);
-                existing.Dispose();
-            }
+            ObjectDisposedException.ThrowIf(_shutdown is not null, this);
+            if (_sessions.TryGetValue(device.Serial, out var existing) && existing.IsRunning) return;
 
-            session = new MirrorSession(device.Serial, CreateProcess(device, options));
+            var session = new MirrorSession(device.Serial, CreateProcess(device, options));
             try
             {
                 if (!session.Process.Start()) throw new InvalidOperationException("scrcpy 进程未能启动。");
-                session.Started = true;
-                _sessions.Add(device.Serial, session);
-                session.OutputTask = PumpAsync(session, session.Process.StandardOutput);
-                session.ErrorTask = PumpAsync(session, session.Process.StandardError);
+                _sessions[device.Serial] = session;
+                _monitored.Add(session);
+                session.MonitorTask = Task.Run(() => MonitorAsync(session));
             }
             catch (Exception exception)
             {
                 _sessions.Remove(device.Serial);
-                ProcessRunner.TryKill(session.Process);
+                _monitored.Remove(session);
+                ProcessRunner.TryKill(session.Process, entireProcessTree: false);
                 session.Dispose();
                 Publish(new MirrorEvent(device.Serial, $"投屏启动失败：{exception.Message}", false));
-                return;
             }
         }
-
-        Publish(new MirrorEvent(device.Serial, "投屏已启动", true));
-        session.MonitorTask = MonitorAsync(session);
     }
 
     public void Stop(string serial)
@@ -88,27 +80,30 @@ public sealed class MirrorService : IDisposable
             if (!_sessions.Remove(serial, out session)) return;
             session.StopRequested = true;
         }
-        ProcessRunner.TryKill(session.Process);
+        // scrcpy can launch an adb client which in turn starts a shared daemon.
+        ProcessRunner.TryKill(session.Process, entireProcessTree: false);
     }
 
-    public void Dispose()
+    public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
+
+    public ValueTask DisposeAsync()
     {
-        MirrorSession[] sessions;
         lock (_sync)
         {
-            if (_disposed) return;
-            _disposed = true;
-            sessions = _sessions.Values.ToArray();
+            if (_shutdown is not null) return new ValueTask(_shutdown);
+            var sessions = _monitored.ToArray();
             _sessions.Clear();
             foreach (var session in sessions) session.StopRequested = true;
+            _shutdown = ProcessRunner.WaitForShutdownAsync(Task.Run(() => FinishShutdownAsync(sessions)));
+            return new ValueTask(_shutdown);
         }
-        foreach (var session in sessions) ProcessRunner.TryKill(session.Process);
-        var monitors = sessions.Select(session => session.MonitorTask).Where(task => task is not null).Cast<Task>().ToArray();
-        if (monitors.Length > 0)
-        {
-            try { Task.WaitAll(monitors, TimeSpan.FromSeconds(5)); }
-            catch (AggregateException) { }
-        }
+    }
+
+    private static async Task FinishShutdownAsync(MirrorSession[] sessions)
+    {
+        foreach (var session in sessions)
+            ProcessRunner.TryKill(session.Process, entireProcessTree: false);
+        await Task.WhenAll(sessions.Select(session => session.MonitorTask)).ConfigureAwait(false);
     }
 
     private Process CreateProcess(DeviceInfo device, MirrorOptions options)
@@ -150,6 +145,7 @@ public sealed class MirrorService : IDisposable
         {
             while (await reader.ReadLineAsync().ConfigureAwait(false) is { } line)
             {
+                if (session.Completed) break;
                 if (line.Length > 0) Publish(new MirrorEvent(session.Serial, line, true));
             }
         }
@@ -159,24 +155,34 @@ public sealed class MirrorService : IDisposable
 
     private async Task MonitorAsync(MirrorSession session)
     {
+        string message;
         try
         {
+            if (!session.StopRequested) Publish(new MirrorEvent(session.Serial, "投屏已启动", true));
+            using var output = session.Process.StandardOutput;
+            using var error = session.Process.StandardError;
+            var pipes = Task.WhenAll(PumpAsync(session, output), PumpAsync(session, error));
             await session.Process.WaitForExitAsync().ConfigureAwait(false);
-            await Task.WhenAll(session.OutputTask!, session.ErrorTask!).ConfigureAwait(false);
-            var message = session.StopRequested
+            try
+            {
+                // Forward the last error lines before announcing exit, even for short-lived starts.
+                await pipes.WaitAsync(ProcessRunner.PipeDrainTimeout).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                ProcessRunner.CloseReaders(session.Process, pipes);
+            }
+            message = session.StopRequested
                 ? "投屏已停止"
                 : session.Process.ExitCode == 0 ? "投屏已结束" : $"投屏进程退出（代码 {session.Process.ExitCode}）";
-            Complete(session, message);
         }
         catch (Exception exception)
         {
-            Complete(session, $"投屏会话异常：{exception.Message}");
+            ProcessRunner.TryKill(session.Process, entireProcessTree: false);
+            message = $"投屏会话异常：{exception.Message}";
         }
-    }
 
-    private void Complete(MirrorSession session, string message)
-    {
-        if (Interlocked.Exchange(ref session.Completed, 1) != 0) return;
+        session.Completed = true;
         var replaced = false;
         lock (_sync)
         {
@@ -187,6 +193,7 @@ public sealed class MirrorService : IDisposable
         }
         session.Dispose();
         if (!replaced) Publish(new MirrorEvent(session.Serial, message, false));
+        lock (_sync) _monitored.Remove(session);
     }
 
     private void Publish(MirrorEvent mirrorEvent)
@@ -204,19 +211,16 @@ public sealed class MirrorService : IDisposable
     {
         public string Serial { get; } = serial;
         public Process Process { get; } = process;
-        public bool Started { get; set; }
-        public bool StopRequested { get; set; }
-        public int Completed;
-        public Task? OutputTask { get; set; }
-        public Task? ErrorTask { get; set; }
-        public Task? MonitorTask { get; set; }
+        public volatile bool StopRequested;
+        public volatile bool Completed;
+        public Task MonitorTask { get; set; } = Task.CompletedTask;
         public bool IsRunning
         {
             get
             {
-                if (!Started || Volatile.Read(ref Completed) != 0) return false;
+                if (Completed) return false;
                 try { return !Process.HasExited; }
-                catch (InvalidOperationException) { return false; }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { return false; }
             }
         }
         public void Dispose() => Process.Dispose();

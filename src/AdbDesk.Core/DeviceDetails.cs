@@ -76,7 +76,7 @@ internal static partial class DeviceDetailsParser
         return string.Empty;
     }
 
-    private static string NormalizeConfiguredName(string value)
+    internal static string NormalizeConfiguredName(string value)
     {
         var normalized = (value ?? string.Empty).Trim();
         return string.Equals(normalized, "null", StringComparison.OrdinalIgnoreCase) ? string.Empty : normalized;
@@ -128,7 +128,14 @@ internal sealed class DeviceDetailsCache(TimeSpan lifetime)
 
     public void Set(string serial, DeviceDetails details)
     {
-        lock (_sync) _entries[serial] = new Entry(details, DateTimeOffset.UtcNow + lifetime);
+        lock (_sync)
+        {
+            // Wireless port changes create keys that will never be looked up again.
+            var now = DateTimeOffset.UtcNow;
+            foreach (var expired in _entries.Where(pair => pair.Value.ExpiresAt <= now).Select(pair => pair.Key).ToArray())
+                _entries.Remove(expired);
+            _entries[serial] = new Entry(details, now + lifetime);
+        }
     }
 
     public void Clear()

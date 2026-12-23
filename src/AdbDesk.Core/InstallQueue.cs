@@ -2,7 +2,7 @@ using System.Collections.Concurrent;
 
 namespace AdbDesk.Core;
 
-public sealed class InstallQueue : IDisposable
+public sealed class InstallQueue : IDisposable, IAsyncDisposable
 {
     private static readonly TimeSpan InstallTimeout = TimeSpan.FromMinutes(5);
     private readonly ToolPaths _paths;
@@ -11,7 +11,7 @@ public sealed class InstallQueue : IDisposable
     private readonly Dictionary<string, SerialQueue> _serialQueues = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<Guid, InstallWork> _work = new();
     private readonly CancellationTokenSource _disposeSource = new();
-    private bool _disposed;
+    private Task? _shutdown;
 
     public InstallQueue(ToolPaths paths) => _paths = paths ?? throw new ArgumentNullException(nameof(paths));
 
@@ -31,13 +31,13 @@ public sealed class InstallQueue : IDisposable
         var item = new InstallWork(Guid.NewGuid(), device.Serial, fullPath);
         lock (_sync)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(_shutdown is not null, this);
             var serialQueue = GetOrCreateSerialQueue(device.Serial);
             serialQueue.Items.Enqueue(item);
             _work[item.Id] = item;
-            Publish(item, "排队中", "等待安装");
             if (serialQueue.Worker is null)
                 serialQueue.Worker = Task.Run(() => RunSerialQueueAsync(serialQueue));
+            Publish(item, "排队中", "等待安装");
         }
         return item.Id;
     }
@@ -50,26 +50,32 @@ public sealed class InstallQueue : IDisposable
         if (Volatile.Read(ref item.Started) == 0) CompleteCanceled(item);
     }
 
-    public void Dispose()
+    public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
+
+    public ValueTask DisposeAsync()
     {
-        Task[] workers;
         lock (_sync)
         {
-            if (_disposed) return;
-            _disposed = true;
-            _disposeSource.Cancel();
-            foreach (var item in _work.Values)
-            {
-                try { item.Cancellation.Cancel(); }
-                catch (ObjectDisposedException) { }
-                if (Volatile.Read(ref item.Started) == 0) CompleteCanceled(item);
-            }
-            workers = _serialQueues.Values.Select(queue => queue.Worker).Where(task => task is not null).Cast<Task>().ToArray();
-        }
+            if (_shutdown is not null) return new ValueTask(_shutdown);
 
-        var workersStopped = workers.Length == 0 || Task.WaitAll(workers, TimeSpan.FromSeconds(5));
-        if (workersStopped)
+            // Mark cancellation immediately. Each serial worker drains its queued
+            // items as canceled, and each running install already links this token.
+            var cancellation = _disposeSource.CancelAsync();
+            var workers = _serialQueues.Values.Select(queue => queue.Worker).OfType<Task>().ToArray();
+            _shutdown = ProcessRunner.WaitForShutdownAsync(FinishShutdownAsync(cancellation, workers));
+            return new ValueTask(_shutdown);
+        }
+    }
+
+    private async Task FinishShutdownAsync(Task cancellation, Task[] workers)
+    {
+        try
         {
+            await Task.WhenAll(workers.Append(cancellation)).ConfigureAwait(false);
+        }
+        finally
+        {
+            // A timed-out worker still needs the semaphore until its own finally runs.
             _globalGate.Dispose();
             _disposeSource.Dispose();
         }
@@ -120,6 +126,7 @@ public sealed class InstallQueue : IDisposable
             await _globalGate.WaitAsync(linked.Token).ConfigureAwait(false);
             globalEntered = true;
             linked.Token.ThrowIfCancellationRequested();
+            _disposeSource.Token.ThrowIfCancellationRequested();
             Publish(item, "安装中", "正在调用 ADB 安装");
 
             var result = await ProcessRunner.RunAsync(
@@ -128,7 +135,7 @@ public sealed class InstallQueue : IDisposable
                 InstallTimeout,
                 line => PublishProgress(item, line),
                 line => PublishProgress(item, line),
-                linked.Token).ConfigureAwait(false);
+                linked.Token, killEntireProcessTree: false).ConfigureAwait(false);
 
             var hasSuccess = result.StandardOutput.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
                 .Concat(result.StandardError.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))

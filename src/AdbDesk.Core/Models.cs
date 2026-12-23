@@ -2,6 +2,8 @@ namespace AdbDesk.Core;
 
 public enum DeviceTransport { Unknown, Usb, Network, Emulator }
 
+public enum DeviceProbeStep { Transport, DevicePath, UsbSelector, DeviceName, Properties, Network }
+
 public record DeviceInfo(string Serial, string Model, string State)
 {
     public bool IsReady => State == "device";
@@ -11,6 +13,7 @@ public record DeviceInfo(string Serial, string Model, string State)
     public DeviceTransport Transport { get; init; } = DeviceTransport.Unknown;
     public long? TransportId { get; init; }
     public int? WirelessPort { get; init; }
+    public DeviceProbeStep? TimedOutAt { get; init; }
     public string DetailsError { get; init; } = "";
     public DeviceNetworkInfo Network { get; init; } = DeviceNetworkInfo.Empty;
 }

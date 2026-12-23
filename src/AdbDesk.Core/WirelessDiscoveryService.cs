@@ -17,6 +17,10 @@ public sealed record WirelessServiceEntry(
 public sealed record WirelessDiscoverySnapshot(IReadOnlyList<WirelessServiceEntry> Services, string Warning)
 {
     public int RemovedStaleEndpoints { get; init; }
+    public IReadOnlyList<DeviceInfo> WirelessDevices { get; init; } = [];
+    public bool DeviceListConfirmed { get; init; }
+    public int AdbServiceCount { get; init; }
+    public int LanServiceCount { get; init; }
 }
 
 /// <summary>One bounded refresh. Advertisements are never interpreted as authorization or connectivity.</summary>
@@ -86,7 +90,8 @@ public sealed class WirelessDiscoveryService
             var lanResult = await lanTask.ConfigureAwait(false);
             if (serviceResult.Value.Length > 128 * 1024)
                 serviceResult = new("", "无线服务发现返回的数据超过大小限制，已忽略。");
-            var merged = MdnsServices.Parse(serviceResult.Value).Concat(lanResult.Value.Services).Distinct().ToArray();
+            var advertised = MdnsServices.Parse(serviceResult.Value);
+            var merged = advertised.Concat(lanResult.Value.Services).Distinct().ToArray();
             IReadOnlyList<MdnsService> services = merged.Take(1024).ToArray();
             var devices = deviceResult.Value;
             var warnings = new List<string> { serviceResult.Warning, deviceResult.Warning, lanResult.Warning, lanResult.Value.Warning };
@@ -153,7 +158,11 @@ public sealed class WirelessDiscoveryService
             warnings.Add(_names.Remember(entries, names.Entries));
             return new(entries, string.Join("；", warnings.Where(warning => warning.Length > 0).Distinct(StringComparer.Ordinal)))
             {
-                RemovedStaleEndpoints = filtered.RemovedCount
+                RemovedStaleEndpoints = filtered.RemovedCount,
+                AdbServiceCount = advertised.Count,
+                LanServiceCount = lanResult.Value.Services.Count,
+                DeviceListConfirmed = deviceResult.Warning.Length == 0 && merged.Length <= 1024,
+                WirelessDevices = devices.Where(d => d.Transport == DeviceTransport.Network && d.IsNetworkConnection).ToArray()
             };
         }
         finally { _refreshGate.Release(); }
@@ -254,6 +263,12 @@ public sealed class WirelessDiscoveryService
         var properties = await ReadTextAsync(paths, "shell getprop", device.Serial, 64 * 1024, token).ConfigureAwait(false);
         var details = DeviceDetailsParser.Parse(device, "", properties, "", []);
         return device with { DeviceName = details.DeviceName, Model = details.Model.Length > 0 ? details.Model : device.Model };
+    }
+
+    public static async Task<string> ReadWirelessSerialAsync(ToolPaths paths, DeviceInfo device, CancellationToken token)
+    {
+        if (!device.IsReady || device.Transport != DeviceTransport.Network || !device.IsNetworkConnection) return "";
+        return (await ReadTextAsync(paths, "shell getprop ro.serialno", device.Serial, 512, token).ConfigureAwait(false)).Trim();
     }
 
     private static async Task<string> ReadTextAsync(

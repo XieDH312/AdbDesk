@@ -3,8 +3,8 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <AssemblyName>AdbDesk</AssemblyName>
-    <Version>1.0.0-beta.15</Version>
-    <VersionCode>10015</VersionCode>
+    <Version>1.0.0-beta.16</Version>
+    <VersionCode>10016</VersionCode>
     <TargetFramework>net10.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
     <ImplicitUsings>enable</ImplicitUsings>

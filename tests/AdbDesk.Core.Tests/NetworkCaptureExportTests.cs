@@ -13,7 +13,7 @@ internal static class NetworkCaptureExportTests
         RequestCapture = new(null, 0, 0, true, ""), ResponseCapture = new(null, 0, 0, true, "")
     };
     private static void Check(bool value, string message) { if (!value) throw new Exception(message); }
-    private static void Reject(Action action) { try { action(); } catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or IOException) { return; } throw new Exception("Expected unsafe/incomplete export rejection"); }
+    private static void Reject(Action action) { try { action(); } catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or IOException or InvalidDataException) { return; } throw new Exception("Expected unsafe/incomplete export rejection"); }
     private static string Temp() { var p = Path.Combine(Path.GetTempPath(), "adbdesk-export-" + Guid.NewGuid()); Directory.CreateDirectory(p); return p; }
     private static CapturedBody Save(string dir, byte[] bytes, string name = "body.bin") { File.WriteAllBytes(Path.Combine(dir, name), bytes); return new(name, bytes.Length, bytes.Length, true, ""); }
 
@@ -57,7 +57,8 @@ internal static class NetworkCaptureExportTests
             var entry = Entry() with { RequestCapture = Save(dir, raw, "request.bin"), ResponseCapture = Save(dir, Compress(raw), "response.bin"), ResponseHeaderItems = [new("Content-Type", "application/json"), new("Content-Encoding", "gzip"), new("Set-Cookie", "a=1"), new("Set-Cookie", "b=2")] };
             var incomplete = entry with { Finished = false, RequestTargetComplete = false, ResponseCapture = null, RequestCapture = new(null, 5, 0, false, "disconnected"), StatusCode = null };
             var path = Path.Combine(dir, "out.har");
-            await NetworkCaptureExport.WriteHarAsync(path, new[] { entry, incomplete }, dir);
+            var unsupported = entry with { ResponseHeaderItems = [new("Content-Encoding", "unknown")] };
+            await NetworkCaptureExport.WriteHarAsync(path, new[] { entry, incomplete, unsupported, entry }, dir);
             using var json = JsonDocument.Parse(await File.ReadAllTextAsync(path));
             var entries = json.RootElement.GetProperty("log").GetProperty("entries");
             var first = entries[0];
@@ -71,6 +72,11 @@ internal static class NetworkCaptureExportTests
             Check(!entries[1].GetProperty("response").GetProperty("content").TryGetProperty("text", out _), "missing body is not preview");
             Check(entries[1].GetProperty("time").GetDouble() == -1 && entries[1].GetProperty("_finished").GetBoolean() == false, "unfinished transaction remains explicit");
             Check(!entries[1].GetProperty("request").GetProperty("_requestTargetComplete").GetBoolean() && entries[1].GetProperty("request").GetProperty("_requestTargetComment").GetString()!.Contains("truncated"), "truncated method or URL cannot masquerade as a full target");
+            var unsupportedContent = entries[2].GetProperty("response").GetProperty("content");
+            Check(!unsupportedContent.TryGetProperty("text", out _) && unsupportedContent.GetProperty("comment").GetString()!.Contains("Unsupported Content-Encoding"),
+                "unsupported body encoding is marked unavailable in HAR");
+            Check(entries[3].GetProperty("response").GetProperty("content").GetProperty("text").GetString() == "{\"ok\":true}",
+                "one unsupported body does not interrupt HAR export");
             await File.WriteAllTextAsync(path, "preserve");
             using var cts = new CancellationTokenSource(); cts.Cancel();
             try { await NetworkCaptureExport.WriteHarAsync(path, new[] { entry }, dir, cts.Token); throw new Exception("Expected cancellation"); } catch (OperationCanceledException) { }
@@ -101,7 +107,10 @@ internal static class NetworkCaptureExportTests
             Check(NetworkCaptureView.ReadBodyText(binary, true, dir).Contains("base64") && NetworkCaptureView.ReadBodyText(binary, true, dir).Contains("AP8="), "binary explicit base64");
             Check(NetworkCaptureView.ReadBodyText(entry with { ResponseCapture = null }, true, dir).Contains("preview-only"), "missing body clearly shows preview fallback");
             var bomb = entry with { ResponseCapture = Save(dir, Compress(new byte[4 * 1024 * 1024 + 1]), "bomb.bin") };
-            Check(NetworkCaptureView.ReadBodyText(bomb, true, dir).Length < 1000, "decompression limit bounds output");
+            var preview = NetworkCaptureView.ReadBodyText(bomb, true, dir);
+            Check(preview.Length < 1000 && preview.Contains("preview-only"), "decompression limit falls back to the preview");
+            var invalidHost = entry with { Url = "https://\u0301.example.test/" };
+            Check(!NetworkCaptureView.Matches(invalidHost, "", "example.test", "", "", "", false, null), "invalid IDN cannot break domain filtering");
             Check(NetworkCaptureView.Matches(entry, "example", "example.test", "POST", "2xx", "json", false, 10), "combined filters");
             Check(!NetworkCaptureView.Matches(entry, "", "ample.test", "", "", "", false, null), "domain matches label boundaries");
             Check(NetworkCaptureView.Matches(entry with { Url = "https://sub.example.test/", StatusCode = 500 }, "", "example.test", "", "5xx", "", true, null), "subdomains and failures");

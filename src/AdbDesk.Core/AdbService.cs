@@ -1,9 +1,13 @@
+using System.Runtime.CompilerServices;
+
 namespace AdbDesk.Core;
 
 public sealed class AdbService
 {
+    public const string DeviceDetailsTimeoutMessage = "设备详情读取超时，已跳过本轮后续查询。";
     private static readonly TimeSpan CommandTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan DetailTimeout = TimeSpan.FromSeconds(6);
+    private static readonly TimeSpan TransportProbeTimeout = TimeSpan.FromSeconds(2);
     private static readonly HashSet<string> KnownStates = new(StringComparer.Ordinal)
     {
         "device", "offline", "unauthorized", "recovery", "sideload", "bootloader", "host"
@@ -13,21 +17,47 @@ public sealed class AdbService
     private readonly SemaphoreSlim _detailGate = new(4, 4);
     private readonly DeviceDetailsCache _detailsCache;
     private readonly DeviceNetworkCache _networkCache = new();
+    private readonly TimeSpan _deviceProbeBudget;
+    // A server snapshot belongs only to the exact rows from a single list request.
+    // A later refresh may reuse serials and transport IDs after a server restart.
+    private readonly ConditionalWeakTable<DeviceInfo, Task<AdbTransportSnapshot>> _transportSnapshots = new();
     public Func<string, CancellationToken, Task<bool>>? ConfirmEndpointAsync { get; init; }
 
     public AdbService(ToolPaths paths) : this(paths, TimeSpan.FromSeconds(30)) { }
 
-    internal AdbService(ToolPaths paths, TimeSpan cacheLifetime)
+    internal AdbService(ToolPaths paths, TimeSpan cacheLifetime, TimeSpan? deviceProbeBudget = null)
     {
         _paths = paths ?? throw new ArgumentNullException(nameof(paths));
         _detailsCache = new DeviceDetailsCache(cacheLifetime);
+        _deviceProbeBudget = deviceProbeBudget ?? DetailTimeout;
+        if (_deviceProbeBudget <= TimeSpan.Zero || _deviceProbeBudget > DetailTimeout)
+            throw new ArgumentOutOfRangeException(nameof(deviceProbeBudget));
     }
 
     public async Task<IReadOnlyList<DeviceInfo>> GetDevicesAsync(CancellationToken cancellationToken = default)
     {
-        var devices = await GetRawDevicesAsync(cancellationToken).ConfigureAwait(false);
-        var enriched = await Task.WhenAll(devices.Select(device => EnrichAsync(device, cancellationToken))).ConfigureAwait(false);
-        return enriched;
+        var devices = await GetDeviceListAsync(cancellationToken).ConfigureAwait(false);
+        return await Task.WhenAll(devices.Select(device => GetDeviceDetailsAsync(device, cancellationToken))).ConfigureAwait(false);
+    }
+
+    /// <summary>Return the ADB list without waiting for per-device commands or transport metadata.</summary>
+    public Task<IReadOnlyList<DeviceInfo>> GetDeviceListAsync(CancellationToken cancellationToken = default) =>
+        // Starting adb can block before the process runner reaches its first await.
+        Task.Run(() => ReadDeviceListAsync(cancellationToken), cancellationToken);
+
+    /// <summary>Enrich an original row returned by GetDeviceListAsync, sharing that list's transport probe.</summary>
+    public async Task<DeviceInfo> GetDeviceDetailsAsync(DeviceInfo device, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(device);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!device.IsReady) return await ApplyTransportAsync(device, cancellationToken).ConfigureAwait(false);
+
+        await _detailGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await Task.Run(() => EnrichAsync(device, cancellationToken), cancellationToken).ConfigureAwait(false);
+        }
+        finally { _detailGate.Release(); }
     }
 
     public void InvalidateNetworkCache() => _networkCache.Clear();
@@ -62,6 +92,8 @@ public sealed class AdbService
         if (!device.IsReady || device.Transport == DeviceTransport.Emulator) return DeviceNetworkInfo.Empty;
         var result = await RunTargetedAsync(device.Serial, ["shell", "ip", "-o", "-4", "addr", "show"], DetailTimeout, cancellationToken).ConfigureAwait(false);
         var network = result.Succeeded ? DeviceNetworkInfo.Parse(result.Output) : DeviceNetworkInfo.Empty with { Error = result.ErrorOrOutput };
+        cancellationToken.ThrowIfCancellationRequested();
+        cancellationToken.ThrowIfCancellationRequested();
         _networkCache.Set($"{device.Serial}\0{device.TransportId}", network);
         return network;
     }
@@ -209,7 +241,7 @@ public sealed class AdbService
         return devices;
     }
 
-    private async Task<IReadOnlyList<DeviceInfo>> GetRawDevicesAsync(CancellationToken cancellationToken)
+    private async Task<IReadOnlyList<DeviceInfo>> ReadDeviceListAsync(CancellationToken cancellationToken)
     {
         var result = await ProcessRunner.RunAsync(
             _paths.Adb,
@@ -219,87 +251,97 @@ public sealed class AdbService
         if (result.ExitCode != 0)
             throw new InvalidOperationException($"ADB 设备查询失败（退出代码 {result.ExitCode}）：{FirstUsefulText(result.StandardError, result.StandardOutput)}");
         var devices = ParseDevices(result.StandardOutput);
-        if (!devices.Any(device => device.Transport == DeviceTransport.Unknown)) return devices;
-        var snapshot = await AdbTransportProbe.ReadAsync(DetailTimeout, cancellationToken).ConfigureAwait(false);
-        return devices.Select(device =>
+        Task<AdbTransportSnapshot>? snapshot = null;
+        foreach (var device in devices)
         {
-            // Known emulator/network serials keep their special UI semantics.
-            if (device.Transport != DeviceTransport.Unknown) return device;
-            var transport = snapshot.Classify(device);
-            return device with
-            {
-                Transport = transport,
-                DetailsError = transport == DeviceTransport.Unknown
-                    ? "无法确认连接类型：" + (snapshot.Error.Length > 0 ? snapshot.Error : "ADB 未返回匹配当前连接的信息。") : ""
-            };
-        }).ToArray();
+            if (device.Transport != DeviceTransport.Unknown) continue;
+            snapshot ??= AdbTransportProbe.ReadAsync(TransportProbeTimeout, cancellationToken);
+            _transportSnapshots.Add(device, snapshot);
+        }
+        return devices;
+    }
+
+    private async Task<DeviceInfo> ApplyTransportAsync(DeviceInfo device, CancellationToken cancellationToken)
+    {
+        if (!_transportSnapshots.TryGetValue(device, out var shared)) return device;
+        var snapshot = await shared.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var transport = snapshot.Classify(device);
+        return device with
+        {
+            Transport = transport,
+            DetailsError = transport == DeviceTransport.Unknown
+                ? "无法确认连接类型：" + (snapshot.Error.Length > 0 ? snapshot.Error : "ADB 未返回匹配当前连接的信息。") : ""
+        };
+    }
+
+    private async Task<IReadOnlyList<DeviceInfo>> GetRawDevicesAsync(CancellationToken cancellationToken)
+    {
+        var devices = await GetDeviceListAsync(cancellationToken).ConfigureAwait(false);
+        return await Task.WhenAll(devices.Select(device => ApplyTransportAsync(device, cancellationToken))).ConfigureAwait(false);
     }
 
     private async Task<DeviceInfo> EnrichAsync(DeviceInfo device, CancellationToken cancellationToken)
     {
-        if (!device.IsReady) return device;
-        var cacheKey = $"{device.Serial}\0{device.TransportId}";
-        if (!_detailsCache.TryGet(cacheKey, out var details))
+        // Use a single deadline across transport, properties and network commands.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var stage = DeviceProbeStep.Transport;
+        deadline.CancelAfter(_deviceProbeBudget);
+        var token = deadline.Token;
+        try
         {
-            await _detailGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
+            device = await ApplyTransportAsync(device, token).ConfigureAwait(false);
+            var cacheKey = $"{device.Serial}\0{device.TransportId}";
+            if (!_detailsCache.TryGet(cacheKey, out var details))
             {
-                if (!_detailsCache.TryGet(cacheKey, out details))
-                {
-                    details = await ProbeDetailsAsync(device, cancellationToken).ConfigureAwait(false);
-                    _detailsCache.Set(cacheKey, details);
-                }
-            }
-            finally
-            {
-                _detailGate.Release();
-            }
-        }
+                stage = DeviceProbeStep.DevicePath;
+                var devPath = await RunTargetedAsync(device.Serial, ["get-devpath"], DetailTimeout, token).ConfigureAwait(false);
+                stage = DeviceProbeStep.UsbSelector;
+                // Never put a live server classification into the property cache.
+                var fallback = device.Transport == DeviceTransport.Unknown
+                    ? await ResolveTransportAsync(device, devPath, token).ConfigureAwait(false)
+                    : DeviceDetailsParser.ClassifyTransport(device.Serial, devPath.Succeeded ? devPath.Output : "");
+                if (device.Transport == DeviceTransport.Unknown && fallback != DeviceTransport.Unknown)
+                    device = device with { Transport = fallback, DetailsError = "" };
 
-        var network = DeviceNetworkInfo.Empty;
-        if (device.Transport != DeviceTransport.Emulator)
-        {
-            await _detailGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                if (!_networkCache.TryGet(cacheKey, out network)) network = await GetNetworkAsync(device, cancellationToken).ConfigureAwait(false);
-            }
-            finally { _detailGate.Release(); }
-        }
-        return device with
-        {
-            DeviceName = details.DeviceName,
-            Model = details.Model.Length == 0 ? device.Model : details.Model,
-            AndroidVersion = details.AndroidVersion,
-            Transport = device.Transport != DeviceTransport.Unknown ? device.Transport : details.Transport,
-            WirelessPort = details.WirelessPort,
-            Network = network,
-            DetailsError = string.Join("；", new[] { details.Error,
-                device.Transport == DeviceTransport.Unknown && details.Transport == DeviceTransport.Unknown ? device.DetailsError : "" }
-                .Where(error => error.Length > 0).Distinct()),
-        };
-    }
+                var errors = new List<string>();
+                if (!devPath.Succeeded) errors.Add(devPath.Error);
+                stage = DeviceProbeStep.DeviceName;
+                var name = await RunTargetedAsync(device.Serial, ["shell", "settings", "get", "global", "device_name"],
+                    DetailTimeout, token).ConfigureAwait(false);
+                if (!name.Succeeded) errors.Add(name.Error);
+                else device = device with { DeviceName = DeviceDetailsParser.NormalizeConfiguredName(name.Output) };
 
-    private async Task<DeviceDetails> ProbeDetailsAsync(DeviceInfo device, CancellationToken cancellationToken)
-    {
-        var errors = new List<string>();
-        var devPath = await RunTargetedAsync(device.Serial, ["get-devpath"], DetailTimeout, cancellationToken).ConfigureAwait(false);
-        if (!devPath.Succeeded) errors.Add(devPath.Error);
-        var configuredName = await RunTargetedAsync(
-            device.Serial,
-            ["shell", "settings", "get", "global", "device_name"],
-            DetailTimeout,
-            cancellationToken).ConfigureAwait(false);
-        if (!configuredName.Succeeded) errors.Add(configuredName.Error);
-        var properties = await RunTargetedAsync(device.Serial, ["shell", "getprop"], DetailTimeout, cancellationToken).ConfigureAwait(false);
-        if (!properties.Succeeded) errors.Add(properties.Error);
-        // Live server metadata belongs to this refresh, never to the property cache.
-        // Only legacy path/USB-selector evidence is retained for old ADB backends.
-        var transport = device.Transport == DeviceTransport.Unknown
-            ? await ResolveTransportAsync(device, devPath, cancellationToken).ConfigureAwait(false)
-            : DeviceDetailsParser.ClassifyTransport(device.Serial, devPath.Succeeded ? devPath.Output : "");
-        return DeviceDetailsParser.Parse(device, configuredName.Output, properties.Output, devPath.Output, errors)
-            with { Transport = transport };
+                stage = DeviceProbeStep.Properties;
+                var properties = await RunTargetedAsync(device.Serial, ["shell", "getprop"], DetailTimeout, token).ConfigureAwait(false);
+                if (!properties.Succeeded) errors.Add(properties.Error);
+                token.ThrowIfCancellationRequested();
+                details = DeviceDetailsParser.Parse(device, name.Output, properties.Output, devPath.Output, errors)
+                    with { Transport = fallback };
+                _detailsCache.Set(cacheKey, details);
+            }
+
+            device = device with
+            {
+                DeviceName = details.DeviceName,
+                Model = details.Model.Length == 0 ? device.Model : details.Model,
+                AndroidVersion = details.AndroidVersion,
+                Transport = device.Transport != DeviceTransport.Unknown ? device.Transport : details.Transport,
+                WirelessPort = details.WirelessPort,
+                DetailsError = string.Join("；", new[] { details.Error,
+                    device.Transport == DeviceTransport.Unknown && details.Transport == DeviceTransport.Unknown ? device.DetailsError : "" }
+                    .Where(error => error.Length > 0).Distinct()),
+            };
+            if (device.Transport == DeviceTransport.Emulator) return device;
+            stage = DeviceProbeStep.Network;
+            if (!_networkCache.TryGet(cacheKey, out var network))
+                network = await GetNetworkAsync(device, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            return device with { Network = network };
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            return device with { DetailsError = DeviceDetailsTimeoutMessage, TimedOutAt = stage };
+        }
     }
 
     private async Task<DeviceTransport> ResolveTransportAsync(

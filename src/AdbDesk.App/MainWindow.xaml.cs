@@ -21,7 +21,6 @@ public partial class MainWindow : Window
     private InstallQueue? _installQueue;
     private PairingService? _pairingService;
     private PairingWindow? _pairingWindow;
-    private int _refreshing;
     private int _deviceRevision;
     private bool _servicesReady;
     private bool _isClosing;
@@ -36,6 +35,7 @@ public partial class MainWindow : Window
         DataContext = this;
         InitializeMirrorPreferences();
         InitializeLogPanelLayout();
+        _mirrorFlush.Tick += FlushMirrorEvents;
         InitializeNetworkStatus();
         InitializeConnectionHistory();
         AdbConsole.RefreshRequested += async (_, _) => await RefreshDevicesAsync();
@@ -49,7 +49,6 @@ public partial class MainWindow : Window
 
     public ObservableCollection<DeviceRow> Devices { get; } = [];
     public ObservableCollection<InstallRow> InstallTasks { get; } = [];
-    public ObservableCollection<string> MirrorLogs { get; } = [];
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
@@ -65,7 +64,8 @@ public partial class MainWindow : Window
         try
         {
             await AppToolbox.StopCapturesAsync();
-            DisposeServices();
+            await DisposeServicesAsync();
+            if (_isClosing) return;
             var paths = ToolPaths.Discover(AppContext.BaseDirectory);
             _toolPaths = paths;
             AdbConsole.Configure(paths);
@@ -78,6 +78,7 @@ public partial class MainWindow : Window
             _mirrorService.Changed += MirrorService_Changed;
             _installQueue.Changed += InstallQueue_Changed;
             _servicesReady = true;
+            InitializeWirelessDiscovery(paths);
             RetryButton.Visibility = Visibility.Collapsed;
             _deviceTimer.Start();
             SetStatus("工具已就绪，正在查找设备", StatusKind.Ready);
@@ -93,90 +94,6 @@ public partial class MainWindow : Window
         finally
         {
             RetryButton.IsEnabled = true;
-        }
-    }
-
-    private async void DeviceTimer_Tick(object? sender, EventArgs e) => await RefreshDevicesAsync();
-
-    private async Task RefreshDevicesAsync()
-    {
-        if (_adbRestarting || _adbService is null || Interlocked.Exchange(ref _refreshing, 1) != 0)
-        {
-            return;
-        }
-
-        var revision = _deviceRevision;
-        try
-        {
-            var discovered = await _adbService.GetDevicesAsync(_lifetime.Token);
-            if (_isClosing || revision != _deviceRevision) return;
-            var serials = discovered.Select(device => device.Serial).ToHashSet(StringComparer.Ordinal);
-
-            for (var i = Devices.Count - 1; i >= 0; i--)
-            {
-                if (!serials.Contains(Devices[i].Serial))
-                {
-                    if (_mirrorService?.IsRunning(Devices[i].Serial) == true || Devices[i].IsConnectionBusy)
-                    {
-                        Devices[i].Update(Devices[i].Device with { State = "stale" });
-                        Devices[i].IsSelected = false;
-                    }
-                    else
-                    {
-                        Devices[i].PropertyChanged -= DeviceRow_PropertyChanged;
-                        Devices.RemoveAt(i);
-                    }
-                }
-            }
-
-            foreach (var device in discovered.OrderByDescending(device => device.IsReady).ThenBy(device => device.Model))
-            {
-                var row = Devices.FirstOrDefault(item => string.Equals(item.Serial, device.Serial, StringComparison.Ordinal));
-                if (row is null)
-                {
-                    row = new DeviceRow(device);
-                    row.PropertyChanged += DeviceRow_PropertyChanged;
-                    Devices.Add(row);
-                }
-                else
-                {
-                    row.Update(device);
-                    if (!row.IsReady)
-                    {
-                        row.IsSelected = false;
-                    }
-                }
-
-                row.IsMirroring = _mirrorService?.IsRunning(device.Serial) == true;
-            }
-
-            UpdateDeviceSummary();
-            AdbConsole.UpdateDevices(discovered);
-            AppToolbox.UpdateDevices(discovered);
-            SetStatus(
-                Devices.Count == 0 ? "未发现设备；请连接 USB 并在手机上确认调试授权" : $"已发现 {Devices.Count} 台设备",
-                Devices.Count == 0 ? StatusKind.Neutral : StatusKind.Ready);
-        }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
-        {
-        }
-        catch (Exception ex)
-        {
-            if (_isClosing || revision != _deviceRevision) return;
-            foreach (var row in Devices)
-            {
-                row.Update(row.Device with { State = "stale" });
-                row.IsSelected = false;
-            }
-
-            UpdateDeviceSummary();
-            AdbConsole.UpdateDevices(Devices.Select(row => row.Device));
-            AppToolbox.UpdateDevices(Devices.Select(row => row.Device));
-            SetStatus($"刷新设备失败：{ex.Message}", StatusKind.Error);
-        }
-        finally
-        {
-            Interlocked.Exchange(ref _refreshing, 0);
         }
     }
 
@@ -201,17 +118,24 @@ public partial class MainWindow : Window
 
     private async void RefreshButton_Click(object sender, RoutedEventArgs e)
     {
+        CancelAllDetails();
         _adbService?.InvalidateNetworkCache();
         await RefreshDevicesAsync();
     }
 
     private async void DeviceWifiIp_Click(object sender, RoutedEventArgs e)
     {
-        if (_isClosing || _adbService is null || (sender as FrameworkElement)?.DataContext is not DeviceRow { IsReady: true } row) return;
+        if (_isClosing || _adbRestarting || _adbService is not { } adb ||
+            (sender as FrameworkElement)?.DataContext is not DeviceRow { IsReady: true } row ||
+            !_manualIpRequests.Add(row)) return;
         try
         {
-            var network = await _adbService.GetNetworkAsync(row.Device, _lifetime.Token);
-            if (_isClosing || !Devices.Contains(row)) return;
+            var device = row.Device;
+            CancelDetails(row);
+            var token = _lifetime.Token;
+            var revision = _deviceRevision;
+            var network = await Task.Run(() => adb.GetNetworkAsync(device, token), token);
+            if (!IsCurrentList(adb, revision) || !Devices.Contains(row) || row.Device.TransportId != device.TransportId || !row.IsReady) return;
             row.Update(row.Device with { Network = network });
             if (network.WifiAddress.Length == 0) { SetStatus("未取得手机 Wi-Fi IP；请检查 Wi-Fi 或 USB 授权。VPN 地址不会作为备用。", StatusKind.Warning); return; }
             Clipboard.SetText(network.WifiAddress);
@@ -219,6 +143,7 @@ public partial class MainWindow : Window
         }
         catch (OperationCanceledException) { }
         catch (Exception ex) { SetStatus($"读取／复制手机 Wi-Fi IP 失败：{ex.Message}", StatusKind.Warning); }
+        finally { _manualIpRequests.Remove(row); }
     }
 
     private async void RetryButton_Click(object sender, RoutedEventArgs e) => await InitializeServicesAsync();
@@ -259,6 +184,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        InterruptAutoConnect();
         _quickConnecting = true;
         QuickConnectButton.IsEnabled = QuickConnectIp.IsEnabled = QuickConnectPort.IsEnabled = false;
         ConnectionHistoryButton.IsEnabled = false;
@@ -284,12 +210,9 @@ public partial class MainWindow : Window
         finally
         {
             _quickConnecting = false;
-            if (!_isClosing)
-            {
-                QuickConnectButton.IsEnabled = QuickConnectIp.IsEnabled = QuickConnectPort.IsEnabled = true;
-                ConnectionHistoryButton.IsEnabled = true;
-                QuickConnectButton.Content = "连接";
-            }
+            QuickConnectButton.IsEnabled = QuickConnectIp.IsEnabled = QuickConnectPort.IsEnabled = true;
+            ConnectionHistoryButton.IsEnabled = true;
+            QuickConnectButton.Content = "连接";
         }
     }
 
@@ -324,6 +247,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        InterruptAutoConnect();
         var window = new PairingWindow(_pairingService, initialTab, RefreshDevicesAsync, GetNetworkHint,
             () => Devices.Where(row => row.IsReady && row.Device.Transport == DeviceTransport.Usb)
                 .SelectMany(row => row.Device.Network.WifiAddresses.Select(address => address.Address)).Distinct().ToArray())
@@ -593,6 +517,9 @@ public partial class MainWindow : Window
             // Keep the old mirror alive until all new geometry and device checks succeed.
             if (replaceExisting) { CloseMirrorToolbar(row.Serial); mirrors.Stop(row.Serial); }
             mirrors.Start(row.Device, options);
+            row.IsMirroring = mirrors.IsRunning(row.Serial);
+            if (row.IsMirroring) EnsureMirrorToolbar(row);
+            UpdateDeviceSummary();
             if (options.Crop is { } crop) AppendMirrorLog(row.Serial, $"保持比例裁剪：{crop.ToScrcpyArgument()}；改变手机方向后请停止并重开投屏。");
             SetStatus($"正在启动 {row.DisplayName} 的独立投屏窗口", StatusKind.Working);
         }
@@ -621,23 +548,6 @@ public partial class MainWindow : Window
         var maxSize = int.TryParse(values.ElementAtOrDefault(0), out var size) && size > 0 ? size : defaults.MaxSize;
         var maxFps = int.TryParse(values.ElementAtOrDefault(1), out var fps) && fps > 0 ? fps : defaults.MaxFps;
         return new MirrorOptions(maxSize, maxFps, AudioCheckBox.IsChecked == true, FullScreen: MirrorFullScreenCheckBox.IsChecked == true);
-    }
-
-    private void MirrorService_Changed(MirrorEvent update)
-    {
-        Dispatcher.BeginInvoke(new Action(() =>
-        {
-            var row = Devices.FirstOrDefault(device => string.Equals(device.Serial, update.Serial, StringComparison.Ordinal));
-            if (row is not null)
-            {
-                row.IsMirroring = _mirrorService?.IsRunning(update.Serial) == true;
-                if (row.IsMirroring) EnsureMirrorToolbar(row);
-                else CloseMirrorToolbar(update.Serial);
-            }
-
-            AppendMirrorLog(update.Serial, update.Message);
-            UpdateDeviceSummary();
-        }));
     }
 
     private void ChooseApkButton_Click(object sender, RoutedEventArgs e)
@@ -847,24 +757,6 @@ public partial class MainWindow : Window
     private bool HasActiveInstallTasks() =>
         InstallTasks.Any(task => ActiveInstallStates.Contains(task.Status));
 
-    private void AppendMirrorLog(string serial, string message)
-    {
-        if (string.IsNullOrWhiteSpace(message))
-        {
-            return;
-        }
-
-        MirrorLogs.Add($"{DateTime.Now:HH:mm:ss}  [{serial}]  {message.Trim()}");
-        while (MirrorLogs.Count > 300)
-        {
-            MirrorLogs.RemoveAt(0);
-        }
-
-        if (MirrorLogList.IsVisible) MirrorLogList.ScrollIntoView(MirrorLogs[^1]);
-    }
-
-    private void ClearLogButton_Click(object sender, RoutedEventArgs e) => MirrorLogs.Clear();
-
     private void HelpButton_Click(object sender, RoutedEventArgs e) => OpenUsageHelp();
 
     private static bool TryGetSingleApk(IDataObject data, out string apkPath)
@@ -905,7 +797,7 @@ public partial class MainWindow : Window
         if (_closePending) return;
 
         var activeInstalls = InstallTasks.Count(task => ActiveInstallStates.Contains(task.Status));
-        var activeMirrors = Devices.Count(device => device.IsMirroring || device.IsMirrorStarting);
+        var activeMirrors = Devices.Count(device => device.IsMirrorStarting || _mirrorService?.IsRunning(device.Serial) == true);
         if (activeInstalls + activeMirrors > 0)
         {
             var answer = MessageBox.Show(
@@ -924,72 +816,81 @@ public partial class MainWindow : Window
 
         _closePending = true;
         _isClosing = true;
-        CloseWirelessDiscovery();
+        CancelAllDetails();
         ApplicationSurface.IsEnabled = false;
         _deviceTimer.Stop();
         AppToolbox.RefreshSuspended = true;
         SetStatus("正在停止采集、保存日志并恢复手机代理…", StatusKind.Working);
         try
         {
+            CloseWirelessDiscovery();
+            await StopWirelessMonitorAsync();
+            // Proxy restoration owns its deadline and may require user acknowledgement.
             await AppToolbox.StopCapturesAsync();
             if (_pendingUpdate is not null) await StartUpdateHelperAsync(_pendingUpdate);
         }
         catch (Exception ex)
         {
+            App.Diagnostics?.RecordException("shutdown-captures", ex);
             if (_pendingUpdate is not null) UpdateDiagnostics.Record("退出并交接更新", ex.ToString());
             _pendingUpdate = null;
             _closePending = _isClosing = false;
+            UpdateWirelessMonitor();
             ApplicationSurface.IsEnabled = true;
             AppToolbox.RefreshSuspended = false;
             _deviceTimer.Start();
             SetStatus("退出未完成：" + ex.Message, StatusKind.Error);
             return;
         }
-        AdbConsole.Shutdown();
-        AppToolbox.Shutdown();
-        _deviceTimer.Stop();
-        CloseWirelessDiscovery();
-        _pairingWindow?.Close();
-        _pairingWindow = null;
-        _lifetime.Cancel();
-        _updateService.Dispose();
-        DisposeServices();
+        // The updater hand-off (if requested) has succeeded. Finish cleanup
+        // without blocking the dispatcher or reentering this Closing event.
+        try
+        {
+            AdbConsole.Shutdown();
+            AppToolbox.Shutdown();
+            await _lifetime.CancelAsync();
+            _updateService.Dispose();
+        }
+        catch (Exception ex) { App.Diagnostics?.RecordException("shutdown-tools", ex); }
+
+        try { await DisposeServicesAsync(); }
+        catch (Exception ex) { App.Diagnostics?.RecordException("shutdown-services", ex); }
+        _mirrorFlush.Stop();
         _lifetime.Dispose();
         _closeComplete = true;
-        // Closing can complete synchronously when no capture needs stopping.
-        // Leave the original Closing event before issuing the final close.
         _ = Dispatcher.BeginInvoke(new Action(Close));
     }
 
-    private void DisposeServices()
+    private async Task DisposeServicesAsync()
     {
-        CloseWirelessDiscovery();
-        DisposeMirrorDisplay();
-        foreach (var serial in _mirrorStarting.Keys.ToArray()) CancelMirrorStart(serial);
-        AdbConsole.Configure(null);
-        AppToolbox.Configure(null);
-        _toolPaths = null;
-        _pairingWindow?.Close();
-        _pairingWindow = null;
-        _pairingService = null;
-
-        if (_mirrorService is not null)
-        {
-            _mirrorService.Changed -= MirrorService_Changed;
-            _mirrorService.Dispose();
-            _mirrorService = null;
-        }
-
-        if (_installQueue is not null)
-        {
-            _installQueue.Changed -= InstallQueue_Changed;
-            _installQueue.Dispose();
-            _installQueue = null;
-        }
-
+        _deviceRevision++;
+        CancelAllDetails();
+        var mirrors = _mirrorService;
+        var installs = _installQueue;
+        _mirrorService = null;
+        _installQueue = null;
         _adbService = null;
         _screenshotService = null;
         _servicesReady = false;
+        await StopWirelessMonitorAsync();
+        _wirelessDiscovery = null;
+        if (mirrors is not null) mirrors.Changed -= MirrorService_Changed;
+        if (installs is not null) installs.Changed -= InstallQueue_Changed;
+        var mirrorStop = mirrors?.DisposeAsync().AsTask() ?? Task.CompletedTask;
+        var installStop = installs?.DisposeAsync().AsTask() ?? Task.CompletedTask;
+        try
+        {
+            CloseWirelessDiscovery();
+            DisposeMirrorDisplay();
+            foreach (var serial in _mirrorStarting.Keys.ToArray()) CancelMirrorStart(serial);
+            AdbConsole.Configure(null);
+            AppToolbox.Configure(null);
+            _toolPaths = null;
+            _pairingWindow?.Close();
+            _pairingWindow = null;
+            _pairingService = null;
+        }
+        finally { await Task.WhenAll(mirrorStop, installStop); }
     }
 
     private enum StatusKind

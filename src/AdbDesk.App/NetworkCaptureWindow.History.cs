@@ -69,7 +69,7 @@ public partial class NetworkCaptureWindow
         if (_browseBusy || _fileBusy || IsCapturing || _closing) return;
         _browseBusy = true;
         var generation = ++_historyGeneration;
-        _detailGeneration++;
+        InvalidateDetails();
         UpdateControls();
         StatusText.Text = "正在读取历史…";
         try

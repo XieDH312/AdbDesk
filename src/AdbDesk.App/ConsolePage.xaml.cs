@@ -35,6 +35,7 @@ public partial class ConsolePage : UserControl
     private bool _ready;
     private bool _updating;
     private bool _pendingTrimmed;
+    private int _outputCharacters;
     private bool _closed;
     public bool IsRunning => _operation is not null;
     public event EventHandler? RefreshRequested;
@@ -42,7 +43,7 @@ public partial class ConsolePage : UserControl
     public ConsolePage()
     {
         InitializeComponent();
-        _outputTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(150) };
+        _outputTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(250) };
         _outputTimer.Tick += (_, _) => FlushOutput();
         _ready = true;
         UpdateDevices([]);
@@ -364,13 +365,23 @@ public partial class ConsolePage : UserControl
             _pendingOutput.Clear();
             _pendingTrimmed = false;
         }
-        if (OutputText.Text.Length + text.Length > 300000)
+        using (OutputText.DeclareChangeBlock())
         {
-            var combined = OutputText.Text + text;
-            OutputText.Text = "[仅保留最近输出；复制和保存导出当前显示的内容]\r\n" + combined[^240000..];
+            if (_outputCharacters + text.Length > 300000)
+            {
+                const string marker = "[仅保留最近输出；复制和保存导出当前显示的内容]\r\n";
+                var start = OutputText.SelectionStart;
+                var end = start + OutputText.SelectionLength;
+                OutputText.Select(0, _outputCharacters + text.Length - 240000);
+                var trimmed = OutputText.SelectionLength;
+                OutputText.SelectedText = marker;
+                _outputCharacters += marker.Length - trimmed;
+                OutputText.Select(marker.Length + Math.Max(0, start - trimmed), Math.Max(0, end - Math.Max(start, trimmed)));
+            }
+            OutputText.AppendText(text);
+            _outputCharacters += text.Length;
         }
-        else OutputText.AppendText(text);
-        if (AutoScroll.IsChecked == true) OutputText.ScrollToEnd();
+        if (AutoScroll.IsChecked == true && IsVisible) OutputText.ScrollToEnd();
     }
 
     private void Stop_Click(object sender, RoutedEventArgs e)
@@ -412,6 +423,7 @@ public partial class ConsolePage : UserControl
     {
         lock (_outputLock) { _pendingOutput.Clear(); _pendingTrimmed = false; }
         OutputText.Clear();
+        _outputCharacters = 0;
     }
 
     private void BrowseParameter_Click(object sender, RoutedEventArgs e)

@@ -104,6 +104,49 @@ internal static class MdnsPacketCollectorTests
         return Task.CompletedTask;
     }
 
+    internal static Task FollowUpsAsync()
+    {
+        const string phone = "192.168.137.86";
+        var collector = new MdnsPacketCollector();
+        string[] name = ["小米.14 (2)", .. Type];
+        var ptr = Packet(Ptr(Type, name));
+        var srv = Packet(Srv(name, Host, 32931));
+        var address = Packet(Address(Host, phone));
+        static void CheckQuestion(byte[] question, string[] labels, byte type)
+        {
+            var expected = Name(labels).Concat(new byte[] { 0, type, 0, 1 });
+            Equal("00000001000000000000", Convert.ToHexString(question[2..12]), "follow-up has one question and no other records");
+            Equal(Convert.ToHexString(expected.ToArray()), Convert.ToHexString(question[12..]), "specific record and original DNS label boundaries are preserved");
+        }
+
+        Equal(0, collector.AddPacket(ptr[..^1], Hotspot, phone, Now).Count, "a malformed response cannot cause a query");
+        Equal(0, collector.AddPacket(ptr, Hotspot, "192.168.101.86", Now).Count, "ignore off-subnet advertisements");
+        Equal(0, collector.AddPacket(Packet(Ptr(["_http", "_tcp", "local"], name)), Hotspot, phone, Now).Count, "no query for unrelated PTRs");
+        Equal(0, collector.AddPacket(Packet(Ptr(Type, Instance, 0)), Hotspot, phone, Now).Count, "no query on goodbye");
+        CheckQuestion(collector.AddPacket(ptr, Hotspot, phone, Now).Single(), name, 33);
+        Equal(0, collector.AddPacket(ptr, Hotspot, phone, Now).Count, "one question per scope even after a repeated advertisement");
+        Equal(0, collector.AddPacket(srv, Hotspot, "192.168.137.87", Now).Count, "SRV from another phone cannot trigger host lookup");
+        Equal(0, collector.AddPacket(srv, Hotspot with { Address = "192.168.137.2" }, phone, Now).Count, "SRV from another interface cannot trigger host lookup");
+        Equal(0, collector.AddPacket(Packet(Srv(name, ["unrelated", "example"], 32931)), Hotspot, phone, Now).Count, "never ask for non-local host names");
+        CheckQuestion(collector.AddPacket(srv, Hotspot, phone, Now).Single(), Host, 1);
+        Equal(0, collector.AddPacket(address, Hotspot, phone, Now).Count, "A responses complete the chain without another query");
+        Equal(0, collector.AddPacket(CompressedPhoneResponse(), Hotspot, phone, Now).Count, "a complete answer needs no follow-up");
+        var partial = Packet(Ptr(Type, Instance), Srv(Instance, Host, 40000));
+        CheckQuestion(collector.AddPacket(partial, Hotspot, "192.168.137.88", Now).Single(), Host, 1);
+        Equal(0, collector.AddPacket(partial, Hotspot, "192.168.137.88", Now).Count, "each phone gets only one A question for the shared host name");
+        Equal(2, collector.Build(Now).Count, "no endpoint is inferred from an incomplete reply's sender IP");
+
+        var expired = new MdnsPacketCollector();
+        expired.AddPacket(Packet(Ptr(Type, name, 1)), Hotspot, phone, Now);
+        Equal(0, expired.AddPacket(srv, Hotspot, phone, Now.AddSeconds(1)).Count, "an expired advertisement cannot trigger host lookup");
+        var bounded = new MdnsPacketCollector();
+        var many = Packet(Enumerable.Range(0, 20).Select(i => Ptr(Type, [$"Phone {i}", .. Type])).ToArray());
+        Equal(8, bounded.AddPacket(many, Hotspot, phone, Now).Count, "a single interface cannot emit an unbounded burst");
+        Equal(0, bounded.AddPacket(ptr, Hotspot, "192.168.137.87", Now).Count, "the question budget spans all responders on an interface");
+        Equal(1, bounded.AddPacket(ptr, Hotspot with { Address = "192.168.137.2" }, phone, Now).Count, "one busy interface cannot consume another's budget");
+        return Task.CompletedTask;
+    }
+
     internal static Task BoundariesAsync()
     {
         var good = CompressedPhoneResponse();

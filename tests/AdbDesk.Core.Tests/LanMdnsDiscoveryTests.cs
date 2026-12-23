@@ -103,11 +103,34 @@ internal static class LanMdnsDiscoveryTests
         Equal(0, wrongSource.Services.Count, "a responder outside the queried subnet cannot create a service");
     }
 
+    internal static async Task FollowUpsAsync()
+    {
+        const string phone = "192.168.137.42";
+        byte[] Part(int type) => Response("Test phone on hotspot", phone, 41001, type);
+        var queries = new List<byte[]>();
+        LanMdnsDiscovery.ReceivePacket? lateReceive = null;
+        var result = await LanMdnsDiscovery.DiscoverAsync([Hotspot], (_, receive, _) =>
+        {
+            lateReceive = receive;
+            queries.AddRange(receive(Part(12), phone));
+            // Simulate a phone that only answers questions for the exact records requested.
+            if (queries.Count == 1 && queries[0][^3] == 33)
+                queries.AddRange(receive(Part(33), phone));
+            if (queries.Count == 2 && queries[1][^3] == 1)
+                queries.AddRange(receive(Part(1), phone));
+            return Task.CompletedTask;
+        }, CancellationToken.None);
+        Equal("", result.Warning, "split replies use the original round without a transport failure");
+        Equal(2, queries.Count, "only the missing SRV and A questions are emitted");
+        Equal("192.168.137.42:41001", result.Services.Single().Endpoint, "the split responses recover the hotspot endpoint");
+        Equal(0, lateReceive!(Response("Late phone", phone, 40000, 12), phone).Count, "closed rounds cannot issue more questions");
+    }
+
     internal static async Task CancellationAsync()
     {
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var raw = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Action<byte[], string>? lateReceive = null;
+        LanMdnsDiscovery.ReceivePacket? lateReceive = null;
         var discovery = LanMdnsDiscovery.DiscoverAsync([Hotspot], (_, receive, _) =>
         {
             lateReceive = receive;
@@ -124,7 +147,7 @@ internal static class LanMdnsDiscoveryTests
         await Task.Yield();
 
         // Even a query that starts background callbacks and returns early cannot keep its collector alive.
-        Action<byte[], string>? returnedReceive = null;
+        LanMdnsDiscovery.ReceivePacket? returnedReceive = null;
         var returned = await LanMdnsDiscovery.DiscoverAsync([Hotspot], (_, receive, _) =>
         {
             returnedReceive = receive;
@@ -136,7 +159,7 @@ internal static class LanMdnsDiscoveryTests
         using var caller = new CancellationTokenSource();
         var cancellationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var cancellationRaw = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Action<byte[], string>? canceledReceive = null;
+        LanMdnsDiscovery.ReceivePacket? canceledReceive = null;
         var canceled = LanMdnsDiscovery.DiscoverAsync([Hotspot], (_, receive, _) =>
         {
             canceledReceive = receive;
@@ -156,26 +179,26 @@ internal static class LanMdnsDiscoveryTests
             throw new Exception("A canceled caller must never start a socket"), alreadyCanceled.Token));
     }
 
-    private static byte[] Response(string instance, string ip, int port)
+    private static byte[] Response(string instance, string ip, int port, int? onlyType = null)
     {
         using var packet = new MemoryStream();
         Write16(packet, 0);
         Write16(packet, 0x8400);
         Write16(packet, 0);
-        Write16(packet, 3);
+        Write16(packet, onlyType is null ? 3 : 1);
         Write16(packet, 0);
         Write16(packet, 0);
         string[] type = ["_adb-tls-connect", "_tcp", "local"];
         string[] service = [instance, .. type];
         string[] host = ["Android", "local"];
-        Record(packet, type, 12, Name(service));
+        if (onlyType is null or 12) Record(packet, type, 12, Name(service));
         using var srv = new MemoryStream();
         Write16(srv, 0);
         Write16(srv, 0);
         Write16(srv, port);
         srv.Write(Name(host));
-        Record(packet, service, 33, srv.ToArray());
-        Record(packet, host, 1, IPAddress.Parse(ip).GetAddressBytes());
+        if (onlyType is null or 33) Record(packet, service, 33, srv.ToArray());
+        if (onlyType is null or 1) Record(packet, host, 1, IPAddress.Parse(ip).GetAddressBytes());
         return packet.ToArray();
     }
 

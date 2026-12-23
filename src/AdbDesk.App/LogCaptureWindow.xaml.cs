@@ -21,7 +21,9 @@ public partial class LogCaptureWindow : Window
     private Task _captureCompletion = Task.CompletedTask;
     private bool _closed, _closeRequested, _closeAllowed, _deviceReady = true, _dirty;
     private int _characters;
-    private long _totalLines;
+    private long _totalLines, _renderedThrough;
+    private bool _rebuildPreview = true;
+    private readonly Queue<(long Number, int Length)> _visibleLines = new();
     private string? _captureFolder;
     public bool IsCapturing => _operation is not null;
     public bool IsClosed => _closed;
@@ -41,8 +43,9 @@ public partial class LogCaptureWindow : Window
             PackageInput.Text = app.PackageName; UserInput.Text = app.UserId.ToString(); ScopeInput.SelectedIndex = 1;
         }
         MaxHeight = SystemParameters.WorkArea.Height; MaxWidth = SystemParameters.WorkArea.Width;
-        _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
-        _timer.Tick += (_, _) => RenderPreview(); _timer.Start();
+        _timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(350) };
+        _timer.Tick += (_, _) => { if (WindowState != WindowState.Minimized) RenderPreview(); };
+        _timer.Start();
         UpdateControls();
     }
 
@@ -116,13 +119,14 @@ public partial class LogCaptureWindow : Window
             var result = await _service.CaptureAsync(options, ReceiveLine, session =>
             {
                 newFolder = session.Folder;
-                lock (_sync) { _lines.Clear(); _characters = 0; _totalLines = 0; _dirty = true; }
+                lock (_sync) { _lines.Clear(); _characters = 0; _totalLines = 0; _dirty = _rebuildPreview = true; }
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
+                    if (_closed || !ReferenceEquals(_operation, operation)) return;
                     _captureFolder = session.Folder;
-                    if (_closed) return;
                     FolderButton.IsEnabled = true;
-                    StatusText.Text = $"正在采集：{session.Scope}\n保存目录：{session.Folder}";
+                    if (!operation.IsCancellationRequested)
+                        StatusText.Text = $"正在采集：{session.Scope}\n保存目录：{session.Folder}";
                 }));
             }, operation.Token);
             if (!_closed) StatusText.Text = $"{(_deviceReady ? (result.Stopped ? "已停止" : "采集已结束") : "设备已离线，采集已停止")} · 已保存 {result.FileCount} 卷 / {result.BytesWritten:N0} 字节。\n{result.Session.Folder}";
@@ -135,8 +139,12 @@ public partial class LogCaptureWindow : Window
         }
         finally
         {
-            // Remain active until the service has stopped its client, drained
-            // both pipes and closed every file, even if this window was closed.
+            // A very short capture can finish before the queued start notification.
+            if (!_closed && newFolder is not null)
+            {
+                _captureFolder = newFolder;
+                FolderButton.IsEnabled = true;
+            }
             _operation = null;
             try
             {
@@ -157,15 +165,66 @@ public partial class LogCaptureWindow : Window
     private void RenderPreview()
     {
         if (_closed) return;
-        LogCaptureLine[] lines; long total;
-        lock (_sync) { if (!_dirty) return; _dirty = false; lines = _lines.ToArray(); total = _totalLines; }
+        LogCaptureLine[] incoming;
+        long total, first;
+        int count;
+        bool rebuild;
+        lock (_sync)
+        {
+            if (!_dirty) return;
+            total = _totalLines;
+            count = _lines.Count;
+            first = total - count + 1;
+            rebuild = _rebuildPreview || first > _renderedThrough;
+            var skip = rebuild ? 0 : (int)(_renderedThrough - first + 1);
+            incoming = _lines.Skip(skip).ToArray();
+            _dirty = _rebuildPreview = false;
+        }
         var level = "VDIWEF"[Math.Clamp(LevelInput.SelectedIndex, 0, 5)];
-        var filtered = lines.Where(line => line.Matches(level, TagInput.Text.Trim(), KeywordInput.Text.Trim())).ToArray();
-        LogText.Text = string.Join(Environment.NewLine, filtered.Select(line => line.Text));
-        if (FollowInput.IsChecked == true) LogText.ScrollToEnd();
-        PreviewInfo.Text = $"累计收到 {total:N0} 行 · 预览缓存 {lines.Length:N0} 行 · 匹配 {filtered.Length:N0} 行；早期日志请查看采集目录。";
+        var tag = TagInput.Text.Trim();
+        var keyword = KeywordInput.Text.Trim();
+        var added = new StringBuilder();
+        var removed = 0;
+        if (rebuild) _visibleLines.Clear();
+        while (_visibleLines.TryPeek(out var expired) && expired.Number < first)
+        {
+            removed += expired.Length + Environment.NewLine.Length;
+            _visibleLines.Dequeue();
+        }
+        var replace = rebuild || (removed > 0 && _visibleLines.Count == 0);
+        var number = total - incoming.Length;
+        foreach (var line in incoming)
+        {
+            number++;
+            if (!line.Matches(level, tag, keyword)) continue;
+            if (_visibleLines.Count > 0) added.AppendLine();
+            added.Append(line.Text);
+            _visibleLines.Enqueue((number, line.Text.Length));
+        }
+        _renderedThrough = total;
+        if (replace || removed > 0 || added.Length > 0)
+        {
+            if (replace) LogText.Text = added.ToString();
+            else
+            {
+                using (LogText.DeclareChangeBlock())
+                {
+                    if (removed > 0)
+                    {
+                        var start = LogText.SelectionStart;
+                        var end = start + LogText.SelectionLength;
+                        LogText.Select(0, removed);
+                        LogText.SelectedText = "";
+                        LogText.Select(Math.Max(0, start - removed), Math.Max(0, end - Math.Max(start, removed)));
+                    }
+                    if (added.Length > 0) LogText.AppendText(added.ToString());
+                }
+            }
+            if (FollowInput.IsChecked == true) LogText.ScrollToEnd();
+        }
+        PreviewInfo.Text = $"累计收到 {total:N0} 行 · 预览缓存 {count:N0} 行 · 匹配 {_visibleLines.Count:N0} 行；早期日志请查看采集目录。";
     }
-    private void Filter_Changed(object sender, RoutedEventArgs e) { lock (_sync) _dirty = true; }
+    private void Filter_Changed(object sender, RoutedEventArgs e) { lock (_sync) _dirty = _rebuildPreview = true; }
     private void Scope_Changed(object sender, SelectionChangedEventArgs e)
     {
         if (PackageInput is null || UserInput is null) return;

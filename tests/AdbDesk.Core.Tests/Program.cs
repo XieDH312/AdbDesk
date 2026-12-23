@@ -12,6 +12,15 @@ if (Environment.GetEnvironmentVariable("ADBDESK_TEST_FAKE_TOOL") == "1")
 
 var tests = new (string Name, Func<Task> Run)[]
 {
+    ("wireless reconnect verifies the exact phone before reporting success", WirelessOverviewTests.VerifyAsync),
+    ("wireless reconnect pauses manual disconnect and mirrors once per transport", WirelessOverviewTests.SessionAsync),
+    ("wireless overview preserves ADB-only devices and hotspot clients", WirelessOverviewTests.OverviewAsync),
+    ("wireless reconnect uses exact verified TLS identity on current LAN only", WirelessOverviewTests.AutomationAsync),
+    ("wireless reconnect stores only validated opt-ins and fails closed", WirelessOverviewTests.PreferencesAsync),
+    ("wireless watcher tracks ADB service changes with bounded cancellation", AdbMdnsWatcherTests.RunAsync),
+    ("Windows hotspot snapshot safely describes clients without ports", WindowsHotspotTests.RunAsync),
+    ("hotspot resolves incomplete PTR and SRV announcements", LanMdnsDiscoveryTests.FollowUpsAsync),
+    ("hotspot DNS follow-ups are bounded and isolated", MdnsPacketCollectorTests.FollowUpsAsync),
     ("hotspot DNS parser validates compressed service responses", MdnsPacketCollectorTests.ParsingAsync),
     ("hotspot DNS records assemble without crossing interfaces or responders", MdnsPacketCollectorTests.AssemblyAsync),
     ("hotspot DNS parsing rejects malformed expired and oversized records", MdnsPacketCollectorTests.BoundariesAsync),
@@ -128,6 +137,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("device enumeration parses states and routes through explicit adb arguments", DeviceEnumerationAsync),
     ("device enumeration enriches names versions and authoritative transports", DeviceDetailsAsync),
     ("USB-only selector confirms Windows devices with unknown devpath and rechecks before mutation", UnknownUsbPathAsync),
+    ("device list renders before a blocked probe and stops at its deadline", IncrementalProbeAsync),
+    ("shutdown drains simultaneous installs and mirrors once", ShutdownAsync),
     ("device detail probes are cached bounded and preserve partial devices", DeviceDetailCacheAsync),
     ("wireless enable requires a freshly authorized physical USB transport and Wi-Fi IPv4", WirelessPreconditionsAsync),
     ("wireless enable retries connect and verifies endpoint readiness", WirelessEnableAsync),
@@ -648,6 +659,48 @@ static async Task UnknownUsbPathAsync()
     Equal(0, fixture.CountCommand("usb"), "no USB mode mutation when ambiguous");
 }
 
+static async Task IncrementalProbeAsync()
+{
+    using var fixture = new ToolFixture();
+    const string serial = "192.0.2.5:34111";
+    fixture.SetDevices($"List of devices attached\n{serial} device model:Phone transport_id:1\n");
+    fixture.SetProbeDelay(15000);
+    var service = new AdbService(fixture.Paths, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(3));
+    var basic = (await service.GetDeviceListAsync()).Single();
+    Equal(0, fixture.CountInvocation(serial, "getprop"), "listing does not run shell commands");
+    var enriched = await service.GetDeviceDetailsAsync(basic);
+    Equal(AdbService.DeviceDetailsTimeoutMessage, enriched.DetailsError, "deadline surfaced");
+    True(enriched.TimedOutAt == DeviceProbeStep.Properties, "identify the stalled command");
+    Equal(DeviceTransport.Network, enriched.Transport, "timeout preserves transport");
+    Equal(1, fixture.CountInvocation(serial, "getprop"), "blocked command was started");
+    Equal(0, fixture.CountInvocation(serial, "ip"), "no further commands after timeout");
+    using var cancel = new CancellationTokenSource();
+    cancel.Cancel();
+    try { await service.GetDeviceDetailsAsync(basic, cancel.Token); throw new Exception("cancellation swallowed"); }
+    catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
+}
+
+static async Task ShutdownAsync()
+{
+    using var fixture = new ToolFixture();
+    fixture.SetDelay(15000);
+    await using var mirrors = new MirrorService(fixture.Paths);
+    await using var installs = new InstallQueue(fixture.Paths);
+    var updates = new UpdateCollector(installs);
+    mirrors.Start(Ready("serial-A"), new MirrorOptions());
+    var id = installs.Enqueue(Ready("serial-B"), fixture.CreateApk("busy.apk"));
+    var next = installs.Enqueue(Ready("serial-B"), fixture.CreateApk("next.apk"));
+    await TestWait.UntilAsync(() => fixture.HasRun("install", "serial-B") && fixture.HasRun("mirror", "serial-A"), TimeSpan.FromSeconds(6));
+    await Task.WhenAll(installs.DisposeAsync().AsTask(), mirrors.DisposeAsync().AsTask(),
+        installs.DisposeAsync().AsTask(), mirrors.DisposeAsync().AsTask()).WaitAsync(TimeSpan.FromSeconds(7));
+    Equal("已取消", updates.Last(id).Status, "running install canceled");
+    Equal("已取消", updates.Last(next).Status, "queued install canceled");
+    Equal(1, fixture.CountStarts("install", "serial-B"), "queued install never launched");
+    False(mirrors.IsRunning("serial-A"), "mirror stopped");
+    await fixture.WaitForProcessesToExitAsync(TimeSpan.FromSeconds(3));
+    False(fixture.HasLiveProcesses(), "shutdown did not leave a live tool");
+}
+
 static async Task DeviceDetailCacheAsync()
 {
     using var fixture = new ToolFixture();
@@ -1066,7 +1119,8 @@ static async Task MirrorLifecycleAsync()
 
     mirrors.Stop("serial-A");
     await TestWait.UntilAsync(() => !mirrors.IsRunning("serial-A"), TimeSpan.FromSeconds(3));
-    True(events.Any(item => item.Serial == "serial-A" && !item.IsRunning), "stop event");
+    // Stop removes the session before the final event drains the process output.
+    await TestWait.UntilAsync(() => events.Any(item => item.Serial == "serial-A" && !item.IsRunning), TimeSpan.FromSeconds(4));
 
     mirrors.Start(Ready("fail"), new MirrorOptions());
     await TestWait.UntilAsync(() => events.Any(item => item.Serial == "fail" && !item.IsRunning), TimeSpan.FromSeconds(4));
@@ -1342,7 +1396,9 @@ static class FakeTool
     public static async Task RunAsync(string[] arguments)
     {
         var directory = Environment.GetEnvironmentVariable("ADBDESK_TEST_DIRECTORY")!;
-        await File.WriteAllTextAsync(Path.Combine(directory, $"call-{DateTime.UtcNow.Ticks}-{Environment.ProcessId}.txt"), string.Join('|', arguments));
+        var invocationPath = Path.Combine(directory, $"call-{DateTime.UtcNow.Ticks}-{Environment.ProcessId}.txt");
+        await File.WriteAllTextAsync(invocationPath + ".tmp", string.Join('|', arguments));
+        File.Move(invocationPath + ".tmp", invocationPath);
         if (arguments is ["--console-shared-server"])
         {
             await Task.Delay(TimeSpan.FromMinutes(2));
