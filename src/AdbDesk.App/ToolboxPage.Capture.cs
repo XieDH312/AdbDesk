@@ -11,7 +11,7 @@ public partial class ToolboxPage
 
     private void UpdateCaptureDevices()
     {
-        if (_logWindow is { } log) log.SetDeviceReady(_devices.Any(d => d.Serial == log.Serial && d.IsReady));
+        _logWindow?.UpdateDevices(_devices);
         if (_networkWindow is { } network) network.SetDeviceReady(_devices.Any(d => d.Serial == network.Serial && d.IsReady));
     }
     public async Task StopCapturesAsync()
@@ -34,21 +34,22 @@ public partial class ToolboxPage
         if (_logWindow is { IsClosed: false } existing)
         {
             existing.Activate();
-            StatusText.Text = "日志窗口已打开；可在窗口停止后调整采集范围。";
+            StatusText.Text = app is not null && Serial is { } selected
+                ? existing.PrefillAppScope(app.PackageName, app.UserId, selected)
+                : "日志窗口已打开，可在窗口停止后调整采集范围。";
             return;
         }
-        if (_logWindow?.IsCapturing == true || !TargetReady || _paths is null || Serial is not { } serial) return;
-        var device = _devices.First(d => d.Serial == serial);
-        CreateLogWindow(_paths, serial, device.DeviceName.Length > 0 ? device.DeviceName : device.Model, app).Show();
+        if (_logWindow?.IsCapturing == true || _paths is null) return;
+        var device = _devices.FirstOrDefault(d => d.Serial == Serial && d.IsReady);
+        if (device is null && app is not null) return;
+        CreateLogWindow(_paths, device?.Serial ?? "", device?.Model ?? "", app).Show();
     }
     private string OpenAppLogs(string serial, InstalledApp app)
     {
         if (_closed || RefreshSuspended) return "工具箱正在关闭或重新配置，请稍后再打开应用日志。";
         if (_logWindow is { IsClosed: false } existing)
         {
-            if (existing.Serial != serial)
-                return $"日志窗口固定在设备 {existing.Serial}；请先关闭该窗口，再为设备 {serial} 打开应用日志。";
-            var message = existing.PrefillAppScope(app.PackageName, app.UserId);
+            var message = existing.PrefillAppScope(app.PackageName, app.UserId, serial);
             existing.Activate();
             return message;
         }
@@ -66,6 +67,7 @@ public partial class ToolboxPage
         var window = new LogCaptureWindow(paths, serial, deviceName, app)
         { Owner = Window.GetWindow(this), CanCapture = CanStartCapture };
         _logWindow = window;
+        window.UpdateDevices(_devices);
         window.CaptureStateChanged += (_, _) =>
         {
             if (window.IsClosed && !window.IsCapturing && ReferenceEquals(_logWindow, window)) _logWindow = null;

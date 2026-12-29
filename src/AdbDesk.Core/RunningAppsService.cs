@@ -18,14 +18,22 @@ public static class RunningAppsParser
     private const string PackagePattern = @"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*";
     private const string ComponentPattern = @"(?<package>" + PackagePattern + @")/(?<activity>[A-Za-z0-9_.$]+)";
 
-    public static IReadOnlyList<RunningApp> Foreground(string output)
+    public static IReadOnlyList<RunningApp> Foreground(string output) =>
+        ParseActive(output, @"\b(?:mResumedActivity|topResumedActivity|mTopResumedActivity|ResumedActivity)\s*[:=]\s*ActivityRecord", "前台（已恢复）");
+
+    internal static IReadOnlyList<RunningApp> FocusedWindows(string output) =>
+        ParseActive(output, @"\b(?:mCurrentFocus\s*[:=]\s*Window|mFocusedApp\s*[:=]\s*ActivityRecord)", "前台（窗口焦点）");
+
+    private static IReadOnlyList<RunningApp> ParseActive(string output, string marker, string status)
     {
         var entries = new List<RunningApp>();
+        var pattern = marker + @"\{[^}\r\n]*?\bu(?<user>[0-9]+)\s+" + ComponentPattern + @"(?=[\s}])";
         foreach (var line in output.Split('\n'))
         {
-            if (!Regex.IsMatch(line, @"(?:mResumedActivity|topResumedActivity|ResumedActivity)\s*[:=]")) continue;
-            var match = Regex.Match(line, @"ActivityRecord\{[^\r\n]*?\bu(?<user>\d+)\s+" + ComponentPattern);
-            if (match.Success) entries.Add(FromMatch(match, "前台（已恢复）"));
+            var match = Regex.Match(line, pattern);
+            if (!match.Success || !int.TryParse(match.Groups["user"].Value, out var userId) || userId > 21474) continue;
+            var package = match.Groups["package"].Value;
+            entries.Add(new(package, userId, package + "/" + match.Groups["activity"].Value, status));
         }
         return entries.DistinctBy(x => (x.PackageName, x.UserId, x.Activity)).ToArray();
     }
@@ -99,9 +107,6 @@ public static class RunningAppsParser
     }
 
     internal static bool IsPackage(string package) => Regex.IsMatch(package, "^" + PackagePattern + "$", RegexOptions.CultureInvariant);
-
-    private static RunningApp FromMatch(Match match, string status) => new(match.Groups["package"].Value,
-        int.Parse(match.Groups["user"].Value), match.Groups["package"].Value + "/" + match.Groups["activity"].Value, status);
 }
 
 public sealed class RunningAppsService
@@ -134,6 +139,34 @@ public sealed class RunningAppsService
     }
 
     internal RunningAppsService(Func<ConsoleCommand, CancellationToken, Task<string>> run) => _run = run;
+
+    public async Task<IReadOnlyList<RunningApp>> ForegroundAsync(string serial, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        IReadOnlyList<RunningApp> apps;
+        IOException? activityError = null;
+        try
+        {
+            var output = await RunAsync("shell dumpsys activity activities", serial, token).ConfigureAwait(false);
+            apps = RunningAppsParser.Foreground(output);
+        }
+        catch (IOException ex)
+        {
+            activityError = ex;
+            apps = [];
+        }
+        if (apps.Count == 0)
+        {
+            // Some ROMs omit resumed activities. Require a user and component even in the fallback.
+            token.ThrowIfCancellationRequested();
+            var output = await RunAsync("shell dumpsys window windows", serial, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            apps = RunningAppsParser.FocusedWindows(output);
+            if (apps.Count == 0 && activityError is not null) throw new IOException(activityError.Message, activityError);
+        }
+        token.ThrowIfCancellationRequested();
+        return apps.DistinctBy(app => (app.PackageName, app.UserId)).ToArray();
+    }
 
     public async Task<RunningAppsSnapshot> LoadAsync(string serial, CancellationToken token)
     {

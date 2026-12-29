@@ -81,7 +81,7 @@ public partial class ToolboxPage : UserControl
         RefreshButton.IsEnabled = idle && TargetReady && _service is not null;
         LayoutButton.IsEnabled = idle && TargetReady && _paths is not null;
         AppManagerButton.IsEnabled = !_closed && TargetReady && _paths is not null && !RefreshSuspended;
-        LogCaptureButton.IsEnabled = !_closed && (_logWindow is not null || (TargetReady && _paths is not null && _operation is null));
+        LogCaptureButton.IsEnabled = !_closed && (_logWindow is not null || _paths is not null);
         NetworkCaptureButton.IsEnabled = !_closed && (_networkWindow is not null || (TargetReady && _paths is not null && _operation is null));
         CancelButton.IsEnabled = IsRunning && !_closed;
         RestartButton.IsEnabled = idle && _service is not null;

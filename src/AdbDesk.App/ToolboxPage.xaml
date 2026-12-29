@@ -28,9 +28,9 @@
                 </Grid>
                 <WrapPanel Margin="0,10,0,0">
                     <Button x:Name="AppManagerButton" Content="应用管理" Click="AppManager_Click" Margin="0,0,8,0" ToolTip="管理当前 Android 用户的全部已安装应用"/>
-                    <Button x:Name="LogCaptureButton" Content="日志抓取" Click="LogCapture_Click" Margin="0,0,8,0"/>
+                    <Button x:Name="LogCaptureButton" Content="日志查看" Click="LogCapture_Click" Margin="0,0,8,0" ToolTip="采集 Logcat、查看接口请求或导入插件 JSON"/>
                     <Button x:Name="NetworkCaptureButton" Content="网络抓包" Click="NetworkCapture_Click" Margin="0,0,12,0"/>
-                    <TextBlock Text="日志持续保存 · 自有 Debug App 的 HTTP / HTTPS 调试" FontSize="12" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center"/>
+                    <TextBlock Text="日志实时预览，可选保存 · 自有 Debug App 的 HTTP / HTTPS 调试" FontSize="12" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center"/>
                 </WrapPanel>
             </StackPanel>
         </Border>

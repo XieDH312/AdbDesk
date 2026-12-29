@@ -4,22 +4,27 @@ using System.Text.RegularExpressions;
 
 namespace AdbDesk.Core;
 
-public sealed record LogCaptureOptions(string Serial, string ParentFolder, bool CrashOnly = false,
-    string? PackageName = null, int UserId = 0)
+public sealed record LogCaptureOptions(string Serial, string? ParentFolder = null, bool CrashOnly = false,
+    string? PackageName = null, int UserId = 0, HttpLogProfile? HttpProfile = null, bool SaveToDisk = false)
 {
     public void Validate()
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(ParentFolder);
-        _ = BuildCommand(Serial, CrashOnly, null);
+        if (SaveToDisk && string.IsNullOrWhiteSpace(ParentFolder))
+            throw new ArgumentException("请在设置中选择日志保存目录，或取消勾选“保存日志到本地”。");
+        _ = BuildCommand(Serial, CrashOnly, null, HttpProfile is not null);
+        if (HttpProfile is { PackageFilter: true } profile &&
+            (PackageName is null || !profile.PackageNames.Contains(PackageName, StringComparer.Ordinal)))
+            throw new ArgumentException($"规则 {profile.DisplayName} 只适用于指定应用，请选择 {string.Join("、", profile.PackageNames)}。");
         if (UserId < 0 || UserId > 21474) throw new ArgumentOutOfRangeException(nameof(UserId));
         if (PackageName is not null && !Regex.IsMatch(PackageName, @"\A[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\z"))
             throw new ArgumentException("请输入有效的 Android 包名。", nameof(PackageName));
     }
 
-    public static ConsoleCommand BuildCommand(string serial, bool crashOnly, int? uid)
+    public static ConsoleCommand BuildCommand(string serial, bool crashOnly, int? uid, bool longFormat = false)
     {
         if (uid < 0) throw new ArgumentOutOfRangeException(nameof(uid));
-        return ConsoleCommand.Parse("logcat -v threadtime " + (crashOnly ? "-b crash" : "-b main -b system -b crash") +
+        if (crashOnly && longFormat) throw new ArgumentException("仅采集 crash 时无法解析接口请求。");
+        return ConsoleCommand.Parse("logcat -v " + (longFormat ? "long " : "threadtime ") + (crashOnly ? "-b crash" : "-b main -b system -b crash") +
             (uid is { } value ? " --uid=" + value.ToString(CultureInfo.InvariantCulture) : "") + " *:V", serial);
     }
 
@@ -51,7 +56,7 @@ public sealed record LogCaptureLine(string Text, char? Level, string Tag, int? P
     private static int Rank(char value) => "VDIWEFA".IndexOf(value);
 }
 
-/// <summary>Preview only. Raw capture is written before decoding, without these display limits.</summary>
+/// <summary>Preview only. Optional raw recording receives the original chunks without these display limits.</summary>
 public sealed class LogCaptureLineDecoder
 {
     private readonly StringBuilder _pending = new();

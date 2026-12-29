@@ -57,6 +57,7 @@ internal static class ToolboxTests
 
     public static async Task ServiceAsync()
     {
+        await ForegroundAsync();
         var calls = new List<ConsoleCommand>();
         var service = new RunningAppsService((command, token) =>
         {
@@ -87,6 +88,58 @@ internal static class ToolboxTests
         calls.Clear();
         await service.StopAsync("phone-B", new RunningApp("com.example", 10, "", ""), default);
         Check(calls.Single().Preview.Contains("phone-B") && calls.Single().HistoryText == "shell am force-stop --user 10 com.example", "mutations target the owning user and selected serial");
+    }
+
+    private static async Task ForegroundAsync()
+    {
+        var calls = new List<string>();
+        var activities = """
+            topResumedActivity=ActivityRecord{aa u10 com.example/.Main t1}
+            mResumedActivity: ActivityRecord{ab u10 com.example/.Detail t1}
+            ResumedActivity: ActivityRecord{cd u0 com.example/.Other t2}
+            mTopResumedActivity=ActivityRecord{de u0 com.other/.Main t3}
+            mLastResumedActivity: ActivityRecord{ef u0 com.old/.Old t4}
+            """;
+        var windows = """
+            mCurrentFocus=Window{aa u11 com.work/.Main}
+            mFocusedApp=ActivityRecord{ab u11 com.work/.Detail t5}
+            mLastFocus=Window{cd u0 com.old/.Old}
+            """;
+        var service = new RunningAppsService((command, token) =>
+        {
+            Check(command.Arguments.Take(2).SequenceEqual(new[] { "-s", "phone-B" }), "foreground query lost target");
+            calls.Add(command.HistoryText);
+            return Task.FromResult(command.HistoryText switch
+            {
+                "shell dumpsys activity activities" => activities,
+                "shell dumpsys window windows" => windows,
+                _ => throw new Exception("foreground lookup must not query tasks or processes")
+            });
+        });
+        var apps = await service.ForegroundAsync("phone-B", default);
+        Check(calls.Count == 1 && apps.Select(a => (a.PackageName, a.UserId)).SequenceEqual(
+            new[] { ("com.example", 10), ("com.example", 0), ("com.other", 0) }), "split-screen distinct package/user pairs");
+        activities = """
+            mResumedActivity: ActivityRecord{ab com.missing/.Main t1}
+            mResumedActivity: ActivityRecord{ab u999999999999 com.invalid/.Main t1}
+            mResumedActivity: ActivityRecord{ab u0 com.fake;bad/.Main t1}
+            """;
+        calls.Clear();
+        var focused = (await service.ForegroundAsync("phone-B", default)).Single();
+        Check(calls.Count == 2 && focused.PackageName == "com.work" && focused.UserId == 11, "fallback to focused window with explicit user");
+        windows = "mCurrentFocus=Window{aa com.unknown/.Main}\nmFocusedApp=null";
+        Check((await service.ForegroundAsync("phone-B", default)).Count == 0, "never infer a missing user");
+        using var cancel = new CancellationTokenSource();
+        calls.Clear();
+        var cancelled = new RunningAppsService((command, token) =>
+        {
+            calls.Add(command.HistoryText);
+            cancel.Cancel();
+            return Task.FromResult("");
+        });
+        try { await cancelled.ForegroundAsync("phone-B", cancel.Token); throw new Exception("foreground lookup ignored cancellation"); }
+        catch (OperationCanceledException) { }
+        Check(calls.Count == 1, "cancellation must skip focus fallback");
     }
 
     private static void Check(bool condition, string reason)

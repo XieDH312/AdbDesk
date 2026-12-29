@@ -7,6 +7,8 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <!-- Keep copied resource fixtures from other output directories out of WPF page compilation. -->
+    <Page Remove="bin/**/App.xaml" />
     <ProjectReference Include="../../src/AdbDesk.App/AdbDesk.App.csproj" />
     <None Include="../../src/AdbDesk.App/App.xaml" Link="App.xaml" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

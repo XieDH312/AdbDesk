@@ -1,64 +1,326 @@
 <Window x:Class="AdbDesk.App.LogCaptureWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="日志采集" Icon="Assets/AdbDesk.ico" Width="1180" Height="790" MinWidth="880" MinHeight="600"
-        WindowStartupLocation="CenterOwner" Closing="Window_Closing">
-    <Grid Margin="18">
+        Title="日志查看" Icon="Assets/AdbDesk.ico" Width="1180" Height="790" MinWidth="880" MinHeight="590"
+        WindowStartupLocation="CenterOwner" Closing="Window_Closing" PreviewKeyDown="Window_PreviewKeyDown" Background="#F5F8FD"
+        FontFamily="Microsoft YaHei UI, Segoe UI" Foreground="{StaticResource InkBrush}">
+    <Window.Resources>
+        <Style TargetType="TextBlock" BasedOn="{StaticResource {x:Type TextBlock}}">
+            <Setter Property="TextWrapping" Value="NoWrap"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+        <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Height" Value="32"/><Setter Property="Padding" Value="11,0"/>
+        </Style>
+        <Style TargetType="ComboBox" BasedOn="{StaticResource {x:Type ComboBox}}">
+            <Setter Property="Height" Value="32"/><Setter Property="Padding" Value="7,3"/>
+        </Style>
+        <Style TargetType="TextBox">
+            <Setter Property="BorderBrush" Value="#CDD9EA"/><Setter Property="Height" Value="32"/>
+            <Setter Property="Padding" Value="7,0"/><Setter Property="VerticalContentAlignment" Value="Center"/>
+        </Style>
+        <Style x:Key="Tab" TargetType="RadioButton">
+            <Setter Property="Foreground" Value="#526683"/><Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Padding" Value="12,7"/><Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="Box" CornerRadius="6" Padding="{TemplateBinding Padding}" Background="Transparent">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Box" Property="Background" Value="#EAF1FD"/></Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Box" Property="Background" Value="#E1ECFF"/><Setter Property="Foreground" Value="#1654C8"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="Rows" TargetType="ListBox">
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="VirtualizingPanel.IsVirtualizing" Value="True"/>
+            <Setter Property="VirtualizingPanel.VirtualizationMode" Value="Recycling"/>
+            <Setter Property="ScrollViewer.CanContentScroll" Value="True"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+        </Style>
+        <Style x:Key="Action" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Height" Value="28"/><Setter Property="Padding" Value="9,0"/>
+            <Setter Property="FontSize" Value="12"/><Setter Property="Background" Value="White"/>
+        </Style>
+    </Window.Resources>
+    <Grid Background="#F5F8FD">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/><RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
-        <DockPanel Margin="0,0,0,12">
-            <WrapPanel DockPanel.Dock="Right">
-                <Button x:Name="StartButton" Content="开始采集" Style="{StaticResource PrimaryButtonStyle}" Click="Start_Click" Margin="0,0,6,0"/>
-                <Button x:Name="StopButton" Content="停止" Click="Stop_Click" IsEnabled="False" Margin="0,0,6,0"/>
-                <Button x:Name="FolderButton" Content="打开采集目录" Click="OpenFolder_Click" IsEnabled="False"/>
-            </WrapPanel>
-            <StackPanel><TextBlock Text="日志采集" FontSize="20" FontWeight="SemiBold"/>
-                <TextBlock x:Name="DeviceText" Foreground="{StaticResource MutedBrush}" Margin="0,5,10,0" TextTrimming="CharacterEllipsis"/>
-            </StackPanel>
-        </DockPanel>
-        <StackPanel x:Name="CaptureSettings" Grid.Row="1">
-            <WrapPanel VerticalAlignment="Center">
-                <TextBlock Text="采集范围" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                <ComboBox x:Name="ScopeInput" Width="140" SelectedIndex="0" SelectionChanged="Scope_Changed" Margin="0,0,12,0">
-                    <ComboBoxItem Content="全部设备日志"/><ComboBoxItem Content="指定应用（UID）"/>
+        <Border Background="White" BorderBrush="{StaticResource LineBrush}" BorderThickness="0,0,0,1" Padding="16,14">
+            <Grid SizeChanged="Header_SizeChanged">
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/><ColumnDefinition Width="10*"/><ColumnDefinition Width="12*"/><ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="HeaderTitle" Text="日志查看" FontWeight="Bold" FontSize="19" Margin="0,0,20,0"/>
+                <ComboBox x:Name="DeviceInput" Grid.Column="1" TextSearch.TextPath="Label" SelectedValuePath="Serial"
+                          SelectionChanged="Device_Changed" AutomationProperties.Name="采集设备" ToolTip="{Binding SelectedItem.Label, RelativeSource={RelativeSource Self}}"
+                          ToolTipService.ShowOnDisabled="True">
+                    <ComboBox.ItemTemplate>
+                        <DataTemplate><TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/></DataTemplate>
+                    </ComboBox.ItemTemplate>
                 </ComboBox>
-                <TextBlock Text="包名" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                <TextBox x:Name="PackageInput" Width="250" Padding="7,5" IsEnabled="False" AutomationProperties.Name="应用包名"/>
-                <TextBlock Text="Android 用户" VerticalAlignment="Center" Margin="12,0,6,0"/>
-                <TextBox x:Name="UserInput" Width="55" Text="0" Padding="7,5" IsEnabled="False" AutomationProperties.Name="Android 用户编号"/>
-                <CheckBox x:Name="CrashInput" Content="仅 crash 缓冲区" VerticalAlignment="Center" Margin="14,0,0,0"/>
-            </WrapPanel>
-            <DockPanel Margin="0,10,0,0">
-                <TextBlock Text="保存到" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                <Button DockPanel.Dock="Right" Content="选择目录…" Click="ChooseFolder_Click" Margin="8,0,0,0"/>
-                <TextBox x:Name="FolderInput" Padding="7,5" AutomationProperties.Name="日志保存父目录"/>
-            </DockPanel>
-        </StackPanel>
-        <Border Grid.Row="2" Background="#EAF2FF" CornerRadius="7" Padding="10,8" Margin="0,12,0,10">
-            <TextBlock FontSize="12" Foreground="#365B91" TextWrapping="Wrap"
-                       Text="开始后读取已有缓冲区及新日志，不清空手机日志。默认 main / system / crash；下方筛选仅影响预览。完整原始输出持续写入独立目录，每 20 MiB 分卷；预览仅保留最新 2,500 行 / 512K 字符。UID 筛选可跨应用重启，可能含共享 UID 的包，不含独立 UID 的隔离进程及系统代报信息。排查完整崩溃可选全部设备日志。"/>
+                <Grid Grid.Column="2" Margin="10,0,6,0">
+                    <ComboBox x:Name="PackageInput" IsEditable="True" IsTextSearchEnabled="False" MaxDropDownHeight="340" StaysOpenOnEdit="True"
+                              DropDownOpened="Packages_Opened" AutomationProperties.Name="选择应用或输入包名"
+                              ToolTipService.ShowOnDisabled="True">
+                        <ComboBox.ToolTip>
+                            <ToolTip>
+                                <StackPanel>
+                                    <TextBlock Text="{Binding PlacementTarget.Text, RelativeSource={RelativeSource AncestorType=ToolTip}}" FontWeight="SemiBold"/>
+                                    <TextBlock Text="可输入部分包名查找，留空采集全部应用。"/>
+                                </StackPanel>
+                            </ToolTip>
+                        </ComboBox.ToolTip>
+                    </ComboBox>
+                    <TextBlock x:Name="PackageHint" Text="全部应用 · 可输入包名" IsHitTestVisible="False" Margin="10,0,24,0"
+                               TextTrimming="CharacterEllipsis" Foreground="{StaticResource MutedBrush}"/>
+                </Grid>
+                <StackPanel Grid.Column="3" Orientation="Horizontal">
+                    <Button x:Name="ForegroundButton" Content="当前前台" Width="82" Margin="0,0,14,0" Click="Foreground_Click"
+                            ToolTip="读取所选设备的前台应用，填入包名和 Android 用户。采集中切换应用需要确认。"/>
+                    <CheckBox x:Name="SaveLogsInput" Content="保存日志到本地" IsChecked="False" Click="SaveLogs_Click"
+                              Checked="SaveLogs_Changed" Unchecked="SaveLogs_Changed"
+                              VerticalAlignment="Center" Margin="0,0,14,0" ToolTip="默认仅在内存中预览。勾选后在设置中确认保存目录，原始日志将按 20 MiB 分卷保存。"/>
+                    <Button x:Name="StartButton" Content="开始采集" Style="{StaticResource PrimaryButtonStyle}" Height="32" Click="Start_Click"/>
+                    <Button x:Name="StopButton" Content="停止" Click="Stop_Click" IsEnabled="False" Margin="6,0"/>
+                    <Button x:Name="SettingsButton" Content="设置  ▾" Click="Settings_Click"/>
+                    <Button x:Name="FolderButton" Content="打开目录" Click="OpenFolder_Click" IsEnabled="False" Margin="6,0,0,0"/>
+                </StackPanel>
+                <Border x:Name="ForegroundPanel" Grid.Row="1" Grid.ColumnSpan="4" Visibility="Collapsed"
+                        Background="#EDF4FF" CornerRadius="6" Padding="10,7" Margin="0,10,0,0">
+                    <DockPanel>
+                        <TextBlock Text="前台应用" FontWeight="SemiBold" Margin="0,0,10,0"/>
+                        <Button x:Name="CancelForegroundButton" DockPanel.Dock="Right" Content="取消" Click="CancelForeground_Click" Margin="6,0,0,0"/>
+                        <Button x:Name="ApplyForegroundButton" DockPanel.Dock="Right" Style="{StaticResource PrimaryButtonStyle}"
+                                Height="32" Click="ApplyForeground_Click"/>
+                        <TextBlock x:Name="ForegroundNotice" DockPanel.Dock="Right" Foreground="#506686" Margin="12,0"
+                                   Text="重新采集会替换当前预览"/>
+                        <ComboBox x:Name="ForegroundChoice" DisplayMemberPath="Identity" Margin="0,0,8,0"
+                                  AutomationProperties.Name="选择前台应用" ToolTip="{Binding SelectedItem.Identity, RelativeSource={RelativeSource Self}}"/>
+                    </DockPanel>
+                </Border>
+            </Grid>
         </Border>
-        <WrapPanel Grid.Row="3" Margin="0,0,0,10">
-            <TextBlock Text="预览级别 ≥" VerticalAlignment="Center" Margin="0,0,8,0"/>
-            <ComboBox x:Name="LevelInput" Width="95" SelectedIndex="0" SelectionChanged="Filter_Changed" Margin="0,0,12,0">
-                <ComboBoxItem Content="V · 全部"/><ComboBoxItem Content="D · 调试"/><ComboBoxItem Content="I · 信息"/>
-                <ComboBoxItem Content="W · 警告"/><ComboBoxItem Content="E · 错误"/><ComboBoxItem Content="F · 致命"/>
-            </ComboBox>
-            <TextBlock Text="Tag" VerticalAlignment="Center" Margin="0,0,6,0"/>
-            <TextBox x:Name="TagInput" Width="145" Padding="7,5" TextChanged="Filter_Changed" AutomationProperties.Name="预览 Tag 筛选"/>
-            <TextBlock Text="关键词" VerticalAlignment="Center" Margin="12,0,6,0"/>
-            <TextBox x:Name="KeywordInput" Width="180" Padding="7,5" TextChanged="Filter_Changed" AutomationProperties.Name="预览关键词筛选"/>
-            <CheckBox x:Name="FollowInput" Content="滚动到底部" IsChecked="True" VerticalAlignment="Center" Margin="12,0,12,0"/>
-            <Button Content="导出当前预览…" Click="Export_Click"/>
-        </WrapPanel>
-        <TextBox x:Name="LogText" Grid.Row="4" IsReadOnly="True" IsUndoEnabled="False" FontFamily="Consolas" FontSize="12"
-                 Background="#111827" Foreground="#E5E7EB" Padding="10" TextWrapping="NoWrap" AcceptsReturn="True"
-                 VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" AutomationProperties.Name="日志预览"/>
-        <StackPanel Grid.Row="5" Margin="0,10,0,0">
-            <TextBlock x:Name="PreviewInfo" FontSize="11" Foreground="{StaticResource MutedBrush}" Text="等待采集。"/>
-            <TextBlock x:Name="StatusText" Text="选择保存目录和范围，点击“开始采集”。" TextWrapping="Wrap" Margin="0,5,0,0"/>
-        </StackPanel>
+        <Border x:Name="SettingsPanel" Grid.Row="1" Visibility="Collapsed" Background="White" Padding="16,10,16,12"
+                BorderBrush="{StaticResource LineBrush}" BorderThickness="0,0,0,1">
+            <StackPanel x:Name="CaptureSettings">
+                <WrapPanel>
+                    <TextBlock Text="接口规则" Margin="0,0,8,0"/>
+                    <ComboBox x:Name="ProfileInput" Width="169" SelectionChanged="Profile_Changed" AutomationProperties.Name="接口解析规则"/>
+                    <Button Content="导入规则…" Click="ImportProfile_Click" Margin="8,0,0,0" ToolTip="导入 Android Studio 插件的 profile JSON"/>
+                    <Button x:Name="ResetProfile" Content="恢复默认" Click="ResetProfile_Click" Margin="6,0,0,0" ToolTip="移除当前导入的规则，恢复同名内置规则"/>
+                    <TextBlock Text="Android 用户" Margin="18,0,6,0"/>
+                    <TextBox x:Name="UserInput" Width="46" Text="0" MaxLength="5" TextChanged="User_Changed" AutomationProperties.Name="Android 用户编号"/>
+                    <CheckBox x:Name="CrashInput" Content="仅 crash 缓冲区" VerticalAlignment="Center" Margin="16,0,0,0" Click="Crash_Click"/>
+                </WrapPanel>
+                <DockPanel Margin="0,8,0,7" IsEnabled="{Binding IsChecked, ElementName=SaveLogsInput}">
+                    <TextBlock Text="保存目录" Margin="0,0,8,0"/>
+                    <Button DockPanel.Dock="Right" Content="选择目录…" Click="ChooseFolder_Click" Margin="8,0,0,0"/>
+                    <TextBox x:Name="FolderInput" AutomationProperties.Name="日志保存父目录"/>
+                </DockPanel>
+                <TextBlock Text="读取已有和新增日志，不清空设备。按应用采集可能包含共享 UID 的其他包。勾选保存后每 20 MiB 分卷，保存和导出均保留原文。"
+                           TextWrapping="Wrap" FontSize="12" Foreground="{StaticResource MutedBrush}"/>
+            </StackPanel>
+        </Border>
+        <DockPanel Grid.Row="2" Margin="16,10">
+            <StackPanel Orientation="Horizontal" Margin="0,0,15,0">
+                <RadioButton x:Name="HttpTab" Content="接口请求" Style="{StaticResource Tab}" GroupName="View" IsChecked="True" Checked="View_Changed"/>
+                <RadioButton x:Name="RawTab" Content="原始日志" Style="{StaticResource Tab}" GroupName="View" Checked="View_Changed"/>
+            </StackPanel>
+            <Grid>
+                <DockPanel x:Name="HttpFilters">
+                    <Button x:Name="ImportButton" DockPanel.Dock="Right" Content="导入 JSON…" Click="Import_Click" ToolTip="打开插件导出的请求 JSON 文件"/>
+                    <Button x:Name="PasteButton" DockPanel.Dock="Right" Content="粘贴 JSON" Click="Paste_Click" Margin="0,0,6,0"/>
+                    <ComboBox x:Name="HttpFilter" DockPanel.Dock="Right" SelectedIndex="0" Width="125" Margin="8,0,10,0" SelectionChanged="HttpFilter_Changed" AutomationProperties.Name="请求类型">
+                        <ComboBoxItem Content="全部请求"/><ComboBoxItem Content="仅错误"/><ComboBoxItem Content="慢请求 ≥ 1 秒"/><ComboBoxItem Content="有提示"/>
+                    </ComboBox>
+                    <Grid>
+                        <TextBox x:Name="HttpSearch" TextChanged="HttpFilter_Changed" AutomationProperties.Name="搜索接口请求" MaxLength="512"/>
+                        <TextBlock x:Name="SearchHint" Text="搜索路径、域名、状态码或请求 ID" IsHitTestVisible="False" Margin="10,0" TextTrimming="CharacterEllipsis" Foreground="{StaticResource MutedBrush}"/>
+                    </Grid>
+                </DockPanel>
+                <DockPanel x:Name="RawFilters" Visibility="Collapsed">
+                    <ComboBox x:Name="LevelInput" Width="89" SelectedIndex="0" SelectionChanged="Filter_Changed" AutomationProperties.Name="最低日志等级">
+                        <ComboBoxItem Content="V · 全部"/><ComboBoxItem Content="D · 调试"/><ComboBoxItem Content="I · 信息"/>
+                        <ComboBoxItem Content="W · 警告"/><ComboBoxItem Content="E · 错误"/><ComboBoxItem Content="F · 致命"/>
+                    </ComboBox>
+                    <TextBlock Text="Tag" Margin="10,0,6,0"/>
+                    <TextBox x:Name="TagInput" Width="108" TextChanged="Filter_Changed" MaxLength="256" AutomationProperties.Name="预览 Tag 筛选"/>
+                    <TextBlock Text="关键词" Margin="10,0,6,0"/>
+                    <Button DockPanel.Dock="Right" Content="导出预览…" Click="Export_Click"/>
+                    <Button DockPanel.Dock="Right" Content="复制" Margin="8,0,6,0" Click="CopyRaw_Click" ToolTip="复制选中行，未选择时复制全部预览"/>
+                    <TextBox x:Name="KeywordInput" TextChanged="Filter_Changed" MaxLength="512" AutomationProperties.Name="预览关键词筛选"/>
+                </DockPanel>
+            </Grid>
+        </DockPanel>
+        <Border Grid.Row="3" Margin="16,0" Background="White" BorderBrush="#D8E2F1" BorderThickness="1" CornerRadius="8" Padding="1">
+            <Grid>
+                <Grid x:Name="HttpPanel">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="44*" MinWidth="314"/><ColumnDefinition Width="5"/><ColumnDefinition Width="56*" MinWidth="378"/></Grid.ColumnDefinitions>
+                    <Grid>
+                        <Grid.RowDefinitions><RowDefinition Height="36"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                        <Grid Margin="13,0,22,0" TextElement.Foreground="#587092" TextElement.FontSize="12">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="61"/><ColumnDefinition Width="*"/><ColumnDefinition Width="53"/><ColumnDefinition Width="72"/></Grid.ColumnDefinitions>
+                            <TextBlock Text="方法"/><TextBlock Text="路径 / 时间" Grid.Column="1"/>
+                            <TextBlock Text="状态" HorizontalAlignment="Center" Grid.Column="2"/>
+                            <TextBlock Text="耗时" HorizontalAlignment="Right" Grid.Column="3"/>
+                        </Grid>
+                        <ListBox x:Name="RequestList" Grid.Row="1" Style="{StaticResource Rows}" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                 SelectionChanged="Request_Changed" AutomationProperties.Name="接口请求列表">
+                            <ListBox.ItemContainerStyle>
+                                <Style TargetType="ListBoxItem">
+                                    <Setter Property="Template">
+                                        <Setter.Value>
+                                            <ControlTemplate TargetType="ListBoxItem">
+                                                <Border x:Name="Row" BorderBrush="#EEF2F8" BorderThickness="0,1,0,0" Background="White">
+                                                    <Border x:Name="Rail" BorderThickness="3,0,0,0" Padding="10,9,9,9"><ContentPresenter/></Border>
+                                                </Border>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Row" Property="Background" Value="#F6F9FF"/></Trigger>
+                                                    <Trigger Property="IsSelected" Value="True">
+                                                        <Setter TargetName="Row" Property="Background" Value="#EAF2FF"/>
+                                                        <Setter TargetName="Rail" Property="BorderBrush" Value="#2563EB"/>
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Setter.Value>
+                                    </Setter>
+                                </Style>
+                            </ListBox.ItemContainerStyle>
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <Grid ToolTip="{Binding Item.Url}" TextElement.FontSize="12">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="61"/><ColumnDefinition Width="*"/><ColumnDefinition Width="53"/><ColumnDefinition Width="72"/></Grid.ColumnDefinitions>
+                                        <TextBlock Text="{Binding Item.Method}" FontWeight="SemiBold" Foreground="{Binding MethodBrush}" TextTrimming="CharacterEllipsis"/>
+                                        <StackPanel Grid.Column="1">
+                                            <TextBlock Text="{Binding Item.Path}" FontFamily="Consolas, Microsoft YaHei UI" FontSize="13" FontWeight="SemiBold" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"/>
+                                            <TextBlock Text="{Binding Subtitle}" FontSize="11" Margin="0,4,0,0" Foreground="#647798" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"/>
+                                        </StackPanel>
+                                        <TextBlock Grid.Column="2" Text="{Binding Item.Status}" Foreground="{Binding StatusBrush}" HorizontalAlignment="Center" TextTrimming="CharacterEllipsis" FontWeight="SemiBold"/>
+                                        <TextBlock Grid.Column="3" Text="{Binding Duration}" Foreground="{Binding DurationBrush}" HorizontalAlignment="Right" TextTrimming="CharacterEllipsis"/>
+                                    </Grid>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                        <TextBlock x:Name="NoRequests" Grid.Row="1" HorizontalAlignment="Center" Margin="24" Foreground="#647798"
+                                   TextAlignment="Center" TextWrapping="Wrap" LineHeight="22" IsHitTestVisible="False"/>
+                    </Grid>
+                    <GridSplitter Grid.Column="1" HorizontalAlignment="Stretch" Background="#E7EDF7" ShowsPreview="True" ResizeBehavior="PreviousAndNext"/>
+                    <StackPanel Grid.Column="2" x:Name="HttpEmpty" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="24">
+                        <TextBlock Text="查看应用打印的接口日志" FontSize="17" HorizontalAlignment="Center" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="RuleHint" Foreground="#215AD3" HorizontalAlignment="Center" Margin="0,10,0,0" TextWrapping="Wrap" TextAlignment="Center"/>
+                        <TextBlock Text="选择应用后开始采集，或导入 Android Studio 插件导出的 JSON。&#10;应用没有输出接口日志时，可切换到原始日志。" TextWrapping="Wrap"
+                                   Margin="0,10,0,0" TextAlignment="Center" LineHeight="22" Foreground="#647798"/>
+                    </StackPanel>
+                    <Grid Grid.Column="2" x:Name="HttpDetails" Visibility="Collapsed">
+                        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                        <StackPanel Margin="14,11,14,0">
+                            <DockPanel>
+                                <Button x:Name="LocateButton" Content="定位原始日志" DockPanel.Dock="Right" Style="{StaticResource Action}" Click="Locate_Click"/>
+                                <TextBlock x:Name="SummaryText" FontWeight="SemiBold" Foreground="#1954BA" TextTrimming="CharacterEllipsis"/>
+                            </DockPanel>
+                            <TextBlock x:Name="UrlText" FontFamily="Consolas, Microsoft YaHei UI" FontSize="13" Margin="0,5,0,5" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                            <TextBlock x:Name="MetadataText" FontSize="12" Foreground="{StaticResource MutedBrush}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                            <TextBlock x:Name="WarningText" Foreground="#A34F04" Margin="0,4,0,0" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                        </StackPanel>
+                        <WrapPanel Grid.Row="1" Margin="8,9,8,8">
+                            <RadioButton x:Name="ResponseTab" Style="{StaticResource Tab}" Content="响应" GroupName="Section" Tag="response" IsChecked="True" Checked="Section_Changed"/>
+                            <RadioButton Style="{StaticResource Tab}" Content="请求" GroupName="Section" Tag="request" Checked="Section_Changed"/>
+                            <RadioButton x:Name="HeadersTab" Style="{StaticResource Tab}" Content="Headers" GroupName="Section" Tag="headers" Checked="Section_Changed"/>
+                            <RadioButton Style="{StaticResource Tab}" Content="完整 JSON" GroupName="Section" Tag="json" Checked="Section_Changed"/>
+                            <Button x:Name="CopyButton" Content="复制" Margin="6,0,0,0" Style="{StaticResource Action}" Click="Copy_Click" ToolTip="复制当前页完整原文"/>
+                            <Button x:Name="SaveButton" Content="导出" Style="{StaticResource Action}" Click="Save_Click" Margin="5,0,0,0" ToolTip="导出完整请求 JSON，包含原始字段"/>
+                        </WrapPanel>
+                        <DockPanel Grid.Row="2" Margin="12,0,12,9">
+                            <Button x:Name="DetailNext" DockPanel.Dock="Right" Style="{StaticResource Action}" Width="32" Margin="4,0,0,0"
+                                    FontFamily="Segoe MDL2 Assets" Content="&#xE70D;" Click="DetailNext_Click" IsEnabled="False"
+                                    ToolTip="下一处（Enter / F3）" AutomationProperties.Name="下一处"/>
+                            <Button x:Name="DetailPrevious" DockPanel.Dock="Right" Style="{StaticResource Action}" Width="32" Margin="6,0,0,0"
+                                    FontFamily="Segoe MDL2 Assets" Content="&#xE70E;" Click="DetailPrevious_Click" IsEnabled="False"
+                                    ToolTip="上一处（Shift+Enter / Shift+F3）" AutomationProperties.Name="上一处"/>
+                            <Border CornerRadius="5" BorderThickness="1" Padding="8,0,3,0">
+                                <Border.Style>
+                                    <Style TargetType="Border">
+                                        <Setter Property="BorderBrush" Value="#CDD9EA"/>
+                                        <Style.Triggers>
+                                            <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter Property="BorderBrush" Value="#3576ED"/></Trigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Border.Style>
+                                <DockPanel>
+                                    <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE721;" Foreground="#627898" FontSize="13" Margin="0,0,5,0"/>
+                                    <Button DockPanel.Dock="Right" x:Name="ClearDetailSearch" ToolTip="清空搜索（Esc）" AutomationProperties.Name="清空详情搜索"
+                                            Visibility="Collapsed" FontFamily="Segoe MDL2 Assets" Content="&#xE711;" Click="ClearDetailSearch_Click" FontSize="10"
+                                            Padding="0" Width="23" Height="22" BorderThickness="0" Background="White" Foreground="#627898"/>
+                                    <TextBlock DockPanel.Dock="Right" x:Name="DetailCount" Foreground="#2559BA" Margin="5,0,4,0"
+                                               FontSize="12" FontWeight="SemiBold" AutomationProperties.Name="当前匹配位置和总数"/>
+                                    <Grid>
+                                        <TextBox x:Name="DetailSearch" Height="26" MaxLength="512" Padding="1,0" BorderThickness="0"
+                                                 TextChanged="DetailSearch_Changed" AutomationProperties.Name="在当前接口详情中查找"/>
+                                        <TextBlock x:Name="DetailSearchHint" Text="在当前详情中查找  Ctrl+F" IsHitTestVisible="False" Margin="3,0"
+                                                   TextTrimming="CharacterEllipsis" Foreground="#7587A2" FontSize="12"/>
+                                    </Grid>
+                                </DockPanel>
+                            </Border>
+                        </DockPanel>
+                        <ListBox Grid.Row="3" x:Name="JsonList" Style="{StaticResource Rows}" Background="#F6F9FE" Padding="8" FontFamily="Consolas, Microsoft YaHei UI"
+                                 FontSize="13" ScrollViewer.HorizontalScrollBarVisibility="Auto" SelectionMode="Extended" PreviewKeyDown="Json_KeyDown" AutomationProperties.Name="JSON 详情">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel Orientation="Horizontal" Height="21">
+                                        <TextBlock Text="{Binding Marker}" Width="16" Foreground="#587092" MouseLeftButtonDown="Fold_Click" Cursor="Hand" ToolTip="展开或折叠"/>
+                                        <TextBlock Text="{Binding Key}" Foreground="#2455BE"/>
+                                        <TextBlock Text="{Binding Value}" Foreground="{Binding Brush}"/>
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                        <ListBox Grid.Row="3" x:Name="FindResultList" Visibility="Collapsed" Style="{StaticResource Rows}"
+                                 Background="#F6F9FE" Padding="8" FontFamily="Consolas, Microsoft YaHei UI" FontSize="13"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Auto" SelectionMode="Extended" PreviewKeyDown="Json_KeyDown"
+                                 AutomationProperties.Name="高亮显示的接口详情">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <ContentPresenter Content="{Binding HighlightedLine, Mode=OneWay}" Margin="16,0,0,0" Height="21"/>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </Grid>
+                </Grid>
+                <Grid x:Name="RawPanel" Visibility="Collapsed" Background="#101A2B">
+                    <ListBox x:Name="LogText" Background="#101A2B" Style="{StaticResource Rows}" Padding="8" SelectionMode="Extended"
+                             PreviewKeyDown="Raw_KeyDown" ScrollViewer.HorizontalScrollBarVisibility="Auto" AutomationProperties.Name="日志预览">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <TextBlock Text="{Binding Line.Text}" Foreground="{Binding Brush}" FontFamily="Consolas, Microsoft YaHei UI" FontSize="13" LineHeight="19" TextWrapping="NoWrap"/>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                    <TextBlock x:Name="RawEmpty" Foreground="#ADBFD6" HorizontalAlignment="Center" IsHitTestVisible="False" Text="等待采集日志"/>
+                </Grid>
+            </Grid>
+        </Border>
+        <DockPanel Grid.Row="4" Margin="16,7,16,9" TextElement.FontSize="12">
+            <Button x:Name="ClearPreviewButton" DockPanel.Dock="Right" Style="{StaticResource Action}" Margin="6,0,0,0"
+                    Click="ClearPreview_Click" ToolTip="仅清空当前页的预览，不清除手机日志或已保存的文件"/>
+            <Button x:Name="PauseScrollButton" DockPanel.Dock="Right" Style="{StaticResource Action}" Margin="12,0,0,0"
+                    Click="PauseScroll_Click" ToolTip="暂停时仍接收新日志，继续时跳转至最新记录"/>
+            <TextBlock x:Name="PreviewInfo" Foreground="#506686" DockPanel.Dock="Right" Margin="12,0,0,0" MaxWidth="344"
+                       TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+            <Border Background="#E5EDFB" CornerRadius="5" Padding="8,3" VerticalAlignment="Center" Margin="0,0,10,0">
+                <TextBlock x:Name="StorageText" Text="仅内存" Foreground="#315583" FontWeight="SemiBold"/>
+            </Border>
+            <TextBlock x:Name="StatusText" Foreground="#445B7C" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" Text="准备就绪，可随时手动导出预览。"/>
+        </DockPanel>
     </Grid>
 </Window>

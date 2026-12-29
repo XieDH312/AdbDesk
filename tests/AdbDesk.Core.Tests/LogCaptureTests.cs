@@ -4,6 +4,9 @@ internal static class LogCaptureTests
 {
     public static Task ParametersAndParsingAsync()
     {
+        new LogCaptureOptions("x").Validate();
+        new LogCaptureOptions("x", "").Validate();
+        Reject(() => new LogCaptureOptions("x", SaveToDisk: true).Validate());
         var command = LogCaptureOptions.BuildCommand("device-1", true, 1010023);
         Check(command.Arguments.SequenceEqual(new[] { "-s", "device-1", "logcat", "-v", "threadtime", "-b", "crash", "--uid=1010023", "*:V" }), "exact device UID crash command");
         Check(!LogCaptureOptions.BuildCommand("device-1", false, null).Arguments.Contains("-c"), "never clear log buffers");
